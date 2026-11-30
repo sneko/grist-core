@@ -1055,6 +1055,28 @@ export interface GristLoadConfig {
 
   // URL the quick-setup "Help us improve" survey POSTs to. Absent/empty = survey hidden.
   helpUsImproveSurveyUrl?: string;
+
+  // Set when end-to-end encrypted documents are enabled (see app/server/lib/encryption/encryptionConfig.ts).
+  encryption?: EncryptionClientConfig;
+}
+
+/**
+ * What browsers need for end-to-end encrypted documents: above all, the provider holding users'
+ * keys and how to reach it.
+ */
+export interface EncryptionClientConfig {
+  provider: EncryptionProviderConfig;
+}
+
+/**
+ * The provider of users' encryption keys (GRIST_ENCRYPTION_PROVIDER), with its own settings:
+ *  - "mock": a stand-in with a hardcoded key, for tests and development only (no security).
+ */
+export type EncryptionProviderConfig = MockEncryptionProviderConfig;
+
+export interface MockEncryptionProviderConfig {
+  kind: "mock";
+  key?: string;  // 64 hex characters; a default is used otherwise.
 }
 
 /**

@@ -24,6 +24,23 @@
  * copies are what the server stores in the home database.
  */
 
+/** Stored in the home database, in docs.options.encryption, for documents that are encrypted. */
+export interface DocEncryptionOptions {
+  version: 1;
+}
+
+/**
+ * Whether a document (given its home database options) is encrypted. Takes any resource (sites
+ * and workspaces never are).
+ */
+export function isEncryptedDoc(doc: object | null | undefined): boolean {
+  type WithOptions = { options?: { encryption?: DocEncryptionOptions | null } | null } | null | undefined;
+  return Boolean((doc as WithOptions)?.options?.encryption);
+}
+
+export const ENCRYPTED_DOC_SERVER_ERROR = "This document is end-to-end encrypted: " +
+  "its content is only available in the browsers of its members";
+
 /** The scope of the document key. Private columns use "column:<id>". */
 export const DOC_SCOPE = "doc";
 
@@ -45,6 +62,11 @@ export function targetTableRef(target: number): number | null {
   return target < 0 ? -target : null;
 }
 
+/** Whether a number is a valid binding target (see tableTarget()). */
+export function isValidTarget(target: unknown): target is number {
+  return Number.isInteger(target) && target !== 0;
+}
+
 /** Describes the engine assets served by the server (see app/server/lib/encryption/engineAssets.ts). */
 export interface EngineManifest {
   version: string;
@@ -53,6 +75,41 @@ export interface EngineManifest {
 
 /** Ciphertext travels as base64 strings, so that it fits in the JSON-based Comm protocol. */
 export type Base64 = string;
+
+/**
+ * Snapshots and files bigger than this travel by parts of this size (a websocket message can't
+ * exceed 100MB).
+ */
+export const ENCRYPTED_PART_BYTES = 8 * 1024 * 1024;
+
+/**
+ * An entry of the document's history, as stored and relayed by the server:
+ *  - "change": a change, encrypted with the document key keyId;
+ *  - "key": the creation of a new key keyId (e.g. after the previous one of its scope got
+ *    retired), with no payload. Entries after it use the new key.
+ */
+export interface EncryptedActionRecord {
+  actionNum: number;     // Position in the document's history, starting at 1.
+  kind: "change" | "key";
+  keyId: string;
+  payload: Base64;       // Encrypted marshalled DocChangeBundle (empty for "key" entries).
+  userId: number | null; // Who pushed it (as identified by the server).
+  timeMs: number;        // When the server accepted it.
+}
+
+/** An encrypted snapshot of the whole document as of actionNum, encrypted with keyId. */
+export interface EncryptedSnapshotRecord {
+  actionNum: number;
+  keyId: string;
+  // The encrypted snapshot, if small enough to be returned whole. Otherwise empty: it's fetched
+  // by parts (fetchEncryptedSnapshot), up to `size` bytes.
+  payload: Base64;
+  size: number;
+  timeMs: number;
+}
+
+/** A payload as given to the server: inline, or uploaded by parts first (beginEncryptedUpload). */
+export type PayloadSource = Base64 | { uploadId: string };
 
 /** A key of the document (without its value, which only members get, wrapped for them). */
 export interface DocKeyInfo {
@@ -120,11 +177,76 @@ export interface DocKeyRecord {
   keyVersion: number;   // The version of the member's encryption key the wrap was made against.
 }
 
+/** A member of the document, with the keys they hold. */
+export interface EncryptionMember {
+  userId: number;
+  email: string;
+  name: string;
+  access: string;
+  // The identifier the key management service knows the user by, when known.
+  vaultUserId: string | null;
+  keyIds: string[];
+}
+
 /** The keys of a document, and the caller's copies of them. */
 export interface EncryptionKeysResult {
   keys: DocKeyInfo[];
   myKeys: DocKeyRecord[];
   bindings: ScopeBinding[];
+}
+
+/** Returned by openEncryptedDoc. */
+export interface EncryptedDocOpenResult extends EncryptionKeysResult {
+  // The latest snapshot (if any), and all actions after it.
+  snapshot: EncryptedSnapshotRecord | null;
+  actions: EncryptedActionRecord[];
+  head: number;                 // actionNum of the latest action (0 if none).
+  access: string;               // The caller's role: "owners", "editors" or "viewers".
+  user: {
+    id: number | null;
+    email: string | null;
+    name: string | null;
+    ref: string | null;
+    vaultUserId: string | null;
+  };
+}
+
+/** Returned by pushEncryptedAction and createEncryptionKey. */
+export type EncryptedPushResult =
+  { accepted: true, actionNum: number, timeMs: number } |
+  // Not computed on top of the latest change (or with an outdated key): the caller must catch up
+  // and retry.
+  { accepted: false, head: number };
+
+/** Passed to createEncryptionKey. */
+export interface NewKeyRequest {
+  scope: string;
+  keyId: string;
+  wraps: Omit<DocKeyRecord, "keyId">[];
+  // For a new key of an existing scope: the latest change known to the caller (as for
+  // pushEncryptedAction). The key change gets recorded right after it.
+  baseActionNum: number;
+  // For the first key of a column scope: the column it makes private, or the table (see tableTarget()).
+  colRef?: number;
+  // The encrypted KeyChangeRecord (see KeyHistory), recorded as the history entry's payload.
+  record?: Base64;
+  // A snapshot of the document as of the key change, saved along with it (encrypted with the
+  // document key current after it), so that both happen together or not at all. With
+  // `compact`, older snapshots and changes are dropped (by owners, e.g. when making a column
+  // private, so that its values aren't available anymore in readable form).
+  snapshot?: PayloadSource;
+  compact?: boolean;
+}
+
+/** Broadcast by the server to browsers that have the document open, for each new entry. */
+export interface EncryptedActionMessage {
+  docId: string;
+  action: EncryptedActionRecord;
+}
+
+/** Broadcast when keys change, e.g. so that a member waiting for a key can proceed. */
+export interface EncryptedKeysMessage {
+  docId: string;
 }
 
 /** Generates a random identifier for a new key. */
