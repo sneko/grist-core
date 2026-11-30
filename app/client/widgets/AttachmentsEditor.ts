@@ -2,6 +2,7 @@
 
 // Grist client libs
 import { DocComm } from "app/client/components/DocComm";
+import { guardDocApi } from "app/client/encryption/serverDataGuard";
 import { makeT } from "app/client/lib/localization";
 import { checkBrowserUploadSizeLimit, selectPicker } from "app/client/lib/uploads";
 import { DocData } from "app/client/models/DocData";
@@ -82,8 +83,8 @@ export class AttachmentsEditor extends NewBaseEditor {
     this._docComm = docData.docComm;
     // View-as-aware so preview/download URLs respect ACLs. Harmless on the upload path: /uploads
     // is access-agnostic, and the real gating is on the WebSocket calls that follow.
-    this._docApi = options.gristDoc.appModel.api.getDocAPI(options.gristDoc.docId(),
-      { propagateViewAs: true });
+    this._docApi = guardDocApi(options.gristDoc.appModel.api.getDocAPI(options.gristDoc.docId(),
+      { propagateViewAs: true }), this._docComm.isEncrypted);
 
     this._rowIds = obsArray(Array.isArray(cellValue) ? cellValue.slice(1) as number[] : []);
     this._attachments = computedArray(this._rowIds, (val: number): Attachment => {

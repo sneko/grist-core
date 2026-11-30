@@ -1,7 +1,7 @@
 import { GristDoc, GristDocImpl } from "app/client/components/GristDoc";
 import { IUndoState } from "app/client/components/UndoStack";
 import { UnsavedChange } from "app/client/components/UnsavedChanges";
-import { loadGristDoc } from "app/client/lib/imports";
+import { loadEncryption, loadGristDoc } from "app/client/lib/imports";
 import { makeT } from "app/client/lib/localization";
 import { logTelemetryEvent } from "app/client/lib/telemetry";
 import { AppModel, getOrgNameOrGuest, reportError } from "app/client/models/AppModel";
@@ -25,6 +25,7 @@ import { delay } from "app/common/delay";
 import { OpenDocMode, OpenDocOptions, OpenLocalDocResult, UserOverride } from "app/common/DocListAPI";
 import { createEmptyDocStateComparison } from "app/common/DocState";
 import { FilteredDocUsageSummary } from "app/common/DocUsage";
+import { isEncryptedDoc } from "app/common/encryption/EncryptionTypes";
 import { Features, mergedFeatures, Product } from "app/common/Features";
 import {
   buildUrlId,
@@ -35,6 +36,7 @@ import {
 } from "app/common/gristUrls";
 import { getReconnectTimeout } from "app/common/gutil";
 import { canEdit, isOwner } from "app/common/roles";
+import { getGristConfig } from "app/common/urlUtils";
 import { UserInfo } from "app/common/User";
 import {
   DOCTYPE_TEMPLATE,
@@ -144,6 +146,9 @@ export interface ImportSource {
 export class DocPageModelImpl extends Disposable implements DocPageModel {
   // Observable set to the instance of GristDoc once it's created.
   public readonly gristDoc = Observable.create<GristDocImpl | null>(this, null);
+  // Whether an end-to-end encrypted document is being opened (decrypted, and its data engine
+  // started, in the browser): the page shows a loader meanwhile.
+  public readonly openingEncrypted = Observable.create<boolean>(this, false);
 
   public readonly pageType = "doc";
 
@@ -500,7 +505,19 @@ contact the document owners to attempt a document recovery. [{{error}}]", { erro
     comm.useDocConnection(doc.id);
     flow.onDispose(() => comm.releaseDocConnection(doc.id));
 
-    const openDocResponse = await comm.openDoc(doc.id, {
+    // End-to-end encrypted documents aren't opened by the server but by the browser itself.
+    const encryptionConfig = getGristConfig().encryption;
+    if (isEncryptedDoc(doc) && !encryptionConfig) {
+      throw new Error(t("End-to-end encrypted documents are not enabled on this server"));
+    }
+    if (isEncryptedDoc(doc)) { this.openingEncrypted.set(true); }
+    const encrypted = isEncryptedDoc(doc) ? await loadEncryption().then(m =>
+      m.EncryptedDocSession.open(comm, doc.id, encryptionConfig!, {
+        isCancelled: () => flow.isCancelled,
+      })).finally(() => { if (!this.isDisposed()) { this.openingEncrypted.set(false); } }) : null;
+    // The flow owns the session until the DocComm takes it over.
+    if (encrypted) { flow.autoDispose(encrypted.session); }
+    const openDocResponse = encrypted ? encrypted.openResponse : await comm.openDoc(doc.id, {
       openMode: doc.openMode,
       linkParameters,
       originalUrlId: options.originalUrlId,
@@ -516,7 +533,10 @@ contact the document owners to attempt a document recovery. [{{error}}]", { erro
       this.updateCurrentDocUsage(openDocResponse.docUsage);
     }
     const gdModule = await gristDocModulePromise;
-    const docComm = gdModule.DocComm.create(flow, comm, openDocResponse, doc.id, this.appModel.notifier);
+    const docComm = encrypted ?
+      (await loadEncryption()).EncryptedDocComm.create(flow, comm, openDocResponse, doc.id, this.appModel.notifier,
+        flow.release(encrypted.session)) :
+      gdModule.DocComm.create(flow, comm, openDocResponse, doc.id, this.appModel.notifier);
     flow.checkIfCancelled();
 
     docComm.changeUrlIdEmitter.addListener(async (newUrlId: string, openResponse: OpenLocalDocResult) => {
@@ -577,6 +597,8 @@ contact the document owners to attempt a document recovery. [{{error}}]", { erro
         }),
     );
     this.proposalNewChangesCount.set(gristDoc.getActionCounter().countFromMark.get());
+    // The client is ready for changes from other browsers now.
+    encrypted?.session.resume();
   }
 
   private _getDocKey(state: IGristUrlState) {
@@ -609,8 +631,11 @@ function addMenu(importSources: ImportSource[], gristDoc: GristDoc, isReadonly: 
       dom.cls("disabled", isReadonly),
     ),
     menuDivider(),
-    buildImportMenu(importSources, isReadonly),
-    buildDocGristImportMenuItem(gristDoc, isReadonly),
+    // Imports are parsed by the server, which mustn't see an encrypted document's data.
+    gristDoc.docComm.encryption ? null : [
+      buildImportMenu(importSources, isReadonly),
+      buildDocGristImportMenuItem(gristDoc, isReadonly),
+    ],
     isReadonly ? menuText(t("You do not have edit access to this document")) : null,
     testId("dp-add-new-menu"),
   ];
@@ -679,6 +704,8 @@ function buildDocInfo(doc: Document, mode: OpenDocMode | undefined): DocInfo {
     }
   }
 
+  // End-to-end encrypted documents can't be copied by the server: they're never opened as forks.
+  if (isEncryptedDoc(doc)) { openMode = "default"; }
   const isPreFork = openMode === "fork";
   const isTemplate = type === DOCTYPE_TEMPLATE && (isFork || isPreFork);
   // A document can be held read-only whatever the access level, so check both.

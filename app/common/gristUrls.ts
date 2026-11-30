@@ -1062,10 +1062,12 @@ export interface GristLoadConfig {
 
 /**
  * What browsers need for end-to-end encrypted documents: above all, the provider holding users'
- * keys and how to reach it.
+ * keys and how to reach it (see app/client/encryption/providers).
  */
 export interface EncryptionClientConfig {
   provider: EncryptionProviderConfig;
+  // URL prefixes of custom widgets allowed in encrypted documents, besides those Grist serves.
+  allowedWidgets?: string[];
 }
 
 /**

@@ -127,6 +127,18 @@ describe("encryption/EncryptionRelay", function() {
       assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_MOCK_KEY must be 64 hex characters/);
     });
 
+    it("gives browsers the custom widgets allowed in encrypted documents", function() {
+      process.env.GRIST_ENCRYPTION_FEATURE_ENABLED = "true";
+      process.env.GRIST_ENCRYPTION_PROVIDER = "mock";
+      process.env.NODE_ENV = "development";
+      process.env.GRIST_ENCRYPTION_ALLOWED_WIDGETS = " https://widgets.example.com/, https://other.example.com/w/ ";
+      assert.deepEqual(getEncryptionClientConfig()?.allowedWidgets,
+        ["https://widgets.example.com/", "https://other.example.com/w/"]);
+      // (A bare origin would also allow e.g. https://widgets.example.com.evil.com.)
+      process.env.GRIST_ENCRYPTION_ALLOWED_WIDGETS = "https://widgets.example.com";
+      assert.throws(() => getEncryptionClientConfig(), /must be a URL prefix ending with a path/);
+    });
+
     it("refuses the stand-in in production", function() {
       process.env.GRIST_ENCRYPTION_FEATURE_ENABLED = "true";
       process.env.GRIST_ENCRYPTION_PROVIDER = "mock";

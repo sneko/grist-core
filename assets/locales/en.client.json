@@ -440,7 +440,8 @@
         "You do not have edit access to this document": "You do not have edit access to this document",
         "Please reload the document and if the error persist, contact the document owners to attempt a document recovery. [{{error}}]": "Please reload the document and if the error persist, contact the document owners to attempt a document recovery. [{{error}}]",
         "Import from {{importSource}}": "Import from {{importSource}}",
-        "Import from...": "Import from..."
+        "Import from...": "Import from...",
+        "End-to-end encrypted documents are not enabled on this server": "End-to-end encrypted documents are not enabled on this server"
     },
     "DocTour": {
         "Cannot construct a document tour from the data in this document. Ensure there is a table named GristDocTour with columns Title, Body, Placement, and Location.": "Cannot construct a document tour from the data in this document. Ensure there is a table named GristDocTour with columns Title, Body, Placement, and Location.",
@@ -542,7 +543,8 @@
         "Enable suggestions": "Enable suggestions",
         "Suggestions": "Suggestions",
         "experiment": "experiment",
-        "For number formats": "For number formats"
+        "For number formats": "For number formats",
+        "For the API: to rename, share or delete it, not to read its content": "For the API: to rename, share or delete it, not to read its content"
     },
     "DocumentUsage": {
         "Size of attachments": "Size of attachments",
@@ -764,7 +766,8 @@
         "Import from Airtable": "Import from Airtable",
         "Airtable": "Airtable",
         "Import from {{importSource}}": "Import from {{importSource}}",
-        "Import from...": "Import from..."
+        "Import from...": "Import from...",
+        "Create encrypted document": "Create encrypted document"
     },
     "Importer": {
         "Merge rows that match these fields:": "Merge rows that match these fields:",
@@ -1173,7 +1176,11 @@
         "unsaved": "unsaved",
         "You may make edits,\nbut they will not affect the original document.\nYou can propose them as suggestions.": "You may make edits,\nbut they will not affect the original document.\nYou can propose them as suggestions.",
         "editing": "editing",
-        "suggesting": "suggesting"
+        "suggesting": "suggesting",
+        "Encrypted": "Encrypted",
+        "End-to-end encrypted: only members holding its key can read this document, the server can't.": "End-to-end encrypted: only members holding its key can read this document, the server can't.",
+        "INSECURE (mock)": "INSECURE (mock)",
+        "This server uses a stand-in for the encryption service, with a known key: documents aren't actually protected. For tests and development only.": "This server uses a stand-in for the encryption service, with a known key: documents aren't actually protected. For tests and development only."
     },
     "duplicatePage": {
         "Duplicate page {{pageName}}": "Duplicate page {{pageName}}",
@@ -1854,7 +1861,8 @@
         "Some required columns aren't mapped": "Some required columns aren't mapped",
         "To use this widget, please map all non-optional columns from the creator panel on the right.": "To use this widget, please map all non-optional columns from the creator panel on the right.",
         "Some required columns are hidden by access rules": "Some required columns are hidden by access rules",
-        "To use this widget, all mapped columns must be visible. Please contact document owner or modify access rules.": "To use this widget, all mapped columns must be visible. Please contact document owner or modify access rules."
+        "To use this widget, all mapped columns must be visible. Please contact document owner or modify access rules.": "To use this widget, all mapped columns must be visible. Please contact document owner or modify access rules.",
+        "This widget can't be used in end-to-end encrypted documents: it would see their content.": "This widget can't be used in end-to-end encrypted documents: it would see their content."
     },
     "FormContainer": {
         "Build your own form": "Build your own form",
@@ -2226,7 +2234,8 @@
         "Learn more about custom widgets": "Learn more about custom widgets",
         "No matching widgets": "No matching widgets",
         "Search": "Search",
-        "Widget URL": "Widget URL"
+        "Widget URL": "Widget URL",
+        "This widget can't be used in end-to-end encrypted documents: it would see their content.": "This widget can't be used in end-to-end encrypted documents: it would see their content."
     },
     "markdown": {
         "# New Markdown Function\n *\n *      We can _write_ [the usual Markdown](https:": {
@@ -2770,7 +2779,8 @@
         "Select widget": "Select widget"
     },
     "CoreNewDocMethods": {
-        "Untitled document": "Untitled document"
+        "Untitled document": "Untitled document",
+        "Untitled encrypted document": "Untitled encrypted document"
     },
     "AuthenticationSection": {
         "Active": "Active",
@@ -3604,7 +3614,8 @@
     "HomeNewDocBlock": {
         "Blank document": "Blank document",
         "Import file": "Import file",
-        "Templates": "Templates"
+        "Templates": "Templates",
+        "Encrypted document": "Encrypted document"
     },
     "startDocGristImport": {
         "Copy data from another document": "Copy data from another document"
@@ -3612,5 +3623,31 @@
     "startHomeGristImport": {
         "Copy data from another document": "Copy data from another document",
         "Data can't be copied to the current workspace.": "Data can't be copied to the current workspace."
+    },
+    "AppUI": {
+        "Opening the encrypted document": "Opening the encrypted document"
+    },
+    "EncryptedDocSession": {
+        "A change by another member couldn't be applied, and was ignored.": "A change by another member couldn't be applied, and was ignored.",
+        "Cancel": "Cancel",
+        "Check again": "Check again",
+        "Enable encryption": "Enable encryption",
+        "Encryption keys are required to open this document": "Encryption keys are required to open this document",
+        "Keys couldn't be replaced after a member lost access: it will be tried again on your next change.": "Keys couldn't be replaced after a member lost access: it will be tried again on your next change.",
+        "No access to the key of this encrypted document": "No access to the key of this encrypted document",
+        "Reload": "Reload",
+        "Reload needed": "Reload needed",
+        "The encryption service did not create a key for you": "The encryption service did not create a key for you",
+        "This document is encrypted, and its owner hasn't set it up yet. It will open as soon as they do.": "This document is encrypted, and its owner hasn't set it up yet. It will open as soon as they do.",
+        "This document is encrypted. You have access to it, but not yet to its key: it will open as soon as an owner opens it and gives you access.": "This document is encrypted. You have access to it, but not yet to its key: it will open as soon as an owner opens it and gives you access.",
+        "This document is encrypted. You must enable encryption on your account to access it.": "This document is encrypted. You must enable encryption on your account to access it.",
+        "This is not available for end-to-end encrypted documents": "This is not available for end-to-end encrypted documents",
+        "Waiting for access": "Waiting for access",
+        "Your account is not known to the encryption service": "Your account is not known to the encryption service"
+    },
+    "EncryptionUI": {
+        "End-to-end encryption": "End-to-end encryption",
+        "Its content is encrypted in members' browsers: the server can't read it": "Its content is encrypted in members' browsers: the server can't read it",
+        "On": "On"
     }
 }

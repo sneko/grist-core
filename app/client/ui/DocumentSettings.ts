@@ -4,6 +4,7 @@
  */
 import { cssPrimarySmallLink, cssSmallButton, cssSmallLinkButton } from "app/client/components/Forms/styles";
 import { GristDoc } from "app/client/components/GristDoc";
+import { buildEncryptionSettings } from "app/client/encryption/EncryptionUI";
 import { ACIndexImpl } from "app/client/lib/ACIndex";
 import { ACSelectItem, buildACSelect } from "app/client/lib/ACSelect";
 import { copyToClipboard } from "app/client/lib/clipboardUtils";
@@ -28,6 +29,7 @@ import { confirmModal, cssModalButtons, cssModalTitle, cssSpinner, modal } from 
 import { buildCurrencyPicker } from "app/client/widgets/CurrencyPicker";
 import { buildTZAutocomplete } from "app/client/widgets/TZAutocomplete";
 import { EngineCode } from "app/common/DocumentSettings";
+import { isEncryptedDoc } from "app/common/encryption/EncryptionTypes";
 import { commonUrls, GristLoadConfig, PREFERRED_STORAGE_ANCHOR } from "app/common/gristUrls";
 import { not, propertyCompare } from "app/common/gutil";
 import { getCurrency, locales } from "app/common/Locales";
@@ -81,6 +83,7 @@ export class DocSettingsPage extends Disposable {
     const isDocOwner = isOwner(docPageModel.currentDoc.get());
     const isDocEditor = isOwnerOrEditor(docPageModel.currentDoc.get());
     const isFork = docPageModel.currentDoc.get()?.isFork;
+    const isEncrypted = isEncryptedDoc(docPageModel.currentDoc.get());
 
     return cssContainer({ tabIndex: "-1" },
       SectionCard(t("Document settings"), [
@@ -121,7 +124,8 @@ export class DocSettingsPage extends Disposable {
           ),
           disabled: isDocOwner ? false : t("Only available to document owners"),
         }),
-        !isFork ? SectionItem({
+        // (Suggestions to encrypted documents are made in members' browsers: not available yet.)
+        (!isFork && !isEncrypted) ? SectionItem({
           id: "acceptProposals",
           name: [t("Suggestions"), betaTag(t("experiment"), { style: "margin-left: 4px;" })],
           description: withInfoTooltip(
@@ -154,12 +158,15 @@ export class DocSettingsPage extends Disposable {
           ),
           disabled: isDocOwner ? false : t("Only available to document owners"),
         }) : null,
+        isEncrypted ? dom.create(buildEncryptionSettings, this._gristDoc) : null,
       ]),
 
+      // (For encrypted documents, notifications can only say that the document changed, and who
+      // changed it: the server can't read it.)
       dom.create(buildNotificationsConfig, this._gristDoc.appModel, this._gristDoc.docApi,
         docPageModel.currentDoc.get()),
 
-      SectionCard(t("Data engine"), [
+      isEncrypted ? null : SectionCard(t("Data engine"), [
         SectionItem({
           id: "timings",
           name: t("Formula timer"),
@@ -201,11 +208,15 @@ document is first opened, or when a document responds to changes.",
         }),
       ]),
 
+      // (For encrypted documents, the REST API only manages the document, not its data.)
       SectionCard(t("API"), [
         SectionItem({
           id: "documentId",
           name: t("Document ID"),
-          description: t("ID for API use"),
+          // (For encrypted documents, the API can't read or change their content: only the
+          // document itself, e.g. its name or who it's shared with.)
+          description: isEncrypted ? t("For the API: to rename, share or delete it, not to read its content") :
+            t("ID for API use"),
           value: cssHoverWrapper(
             cssInput(docPageModel.currentDocId.get(), { tabIndex: "-1" }, clickToSelect(), readonly()),
             cssCopyButton(
@@ -241,7 +252,7 @@ document is first opened, or when a document responds to changes.",
             ]),
           ),
         }),
-        SectionItem({
+        isEncrypted ? null : SectionItem({
           id: "api-console",
           name: t("API console"),
           description: t("Try API calls from the browser"),
@@ -250,7 +261,7 @@ document is first opened, or when a document responds to changes.",
             href: getApiConsoleLink(docPageModel),
           }),
         }),
-        this._gristDoc.docPageModel.isFork.get() ? null : SectionItem({
+        (this._gristDoc.docPageModel.isFork.get() || isEncrypted) ? null : SectionItem({
           id: "webhooks",
           name: t("Webhooks"),
           description: t("Notify other services on doc changes"),
@@ -259,7 +270,7 @@ document is first opened, or when a document responds to changes.",
         }),
       ]),
 
-      isDocOwner ? this._buildAttachmentStorageSection() : null,
+      (isDocOwner && !isEncrypted) ? this._buildAttachmentStorageSection() : null,
     );
   }
 

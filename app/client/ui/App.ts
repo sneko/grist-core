@@ -184,6 +184,10 @@ export class AppImpl extends DisposableWithEvents implements App {
       // Reload any open documents if needed (if clientId changed, or client can't get all missed
       // messages). We'll simply reload the active component of the App regardless of what it is.
       if (message.needReload) {
+        // End-to-end encrypted documents run in the browser and catch up by themselves from the
+        // server's numbered history (see EncryptedDocSession._onConnect): reloading would mean
+        // restarting the data engine and decrypting the whole document again.
+        if (G.window.gristDocPageModel?.gristDoc.get()?.docComm.isEncrypted) { return; }
         this._reloadPane();
       }
     });

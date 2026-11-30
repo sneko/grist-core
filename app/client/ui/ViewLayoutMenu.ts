@@ -69,8 +69,9 @@ export function makeViewLayoutMenu(viewSection: ViewSectionRec, isReadonly: bool
   };
 
   const isCard = (use: UseCB) => use(viewSection.widgetType) === WidgetType.Card;
+  // (Forms take submissions through the server, which can't write to encrypted documents.)
   const showCreateForm = (use: UseCB) => use(viewSection.widgetType) === WidgetType.Table &&
-    Boolean(viewRec.getRowId()) && !isReadonly;
+    Boolean(viewRec.getRowId()) && !isReadonly && !gristDoc.docComm.isEncrypted;
 
   return [
     dom.maybe(isCard, () => contextMenu),
@@ -85,10 +86,14 @@ export function makeViewLayoutMenu(viewSection: ViewSectionRec, isReadonly: bool
       ),
     ),
     menuItemCmd(allCommands.printSection, t("Print widget"), testId("print-section")),
-    menuItemLink(hooks.maybeModifyLinkAttrs({ href: gristDoc.getCsvLink(), target: "_blank", download: "" }),
-      t("Download as CSV"), testId("download-section")),
-    menuItemLink(hooks.maybeModifyLinkAttrs({ href: gristDoc.getXlsxActiveViewLink(), target: "_blank", download: "" }),
-      t("Download as XLSX"), testId("download-section")),
+    // (Downloads are made by the server, which can't read end-to-end encrypted documents.)
+    gristDoc.docComm.isEncrypted ? null : [
+      menuItemLink(hooks.maybeModifyLinkAttrs({ href: gristDoc.getCsvLink(), target: "_blank", download: "" }),
+        t("Download as CSV"), testId("download-section")),
+      menuItemLink(
+        hooks.maybeModifyLinkAttrs({ href: gristDoc.getXlsxActiveViewLink(), target: "_blank", download: "" }),
+        t("Download as XLSX"), testId("download-section")),
+    ],
     dom.maybe(use => ["detail", "single"].includes(use(viewSection.parentKey)), () =>
       menuItemCmd(allCommands.editLayout, t("Edit card layout"),
         dom.cls("disabled", isReadonly))),

@@ -28,6 +28,7 @@ import {
   menuItemSubmenu,
   menuText,
 } from "app/client/ui2018/menus";
+import { isEncryptedDoc } from "app/common/encryption/EncryptionTypes";
 import { buildUrlId, isFeatureEnabled, parseUrlId } from "app/common/gristUrls";
 import * as roles from "app/common/roles";
 import { Document } from "app/common/UserAPI";
@@ -53,7 +54,12 @@ export function buildShareMenuButton(pageModel: DocPageModel): DomContents {
   return dom.maybe(pageModel.currentDoc, (doc) => {
     const isProposable = Boolean(doc.options?.proposedChanges?.acceptProposals);
     const saveCopy = () => handleSaveCopy({ pageModel, doc, modalTitle: t("Save Document") });
-    if (doc.isSnapshot) {
+    if (isEncryptedDoc(doc)) {
+      // The server can't copy or export encrypted documents.
+      return shareButton(null, () => [
+        menuManageUsers(doc, pageModel, { last: true }),
+      ]);
+    } else if (doc.isSnapshot) {
       const backToCurrent = () => urlState().pushUrl({ doc: buildOriginalUrlId(doc.id, true) });
       return shareButton(t("Back to current"), () => [
         menuManageUsers(doc, pageModel),
@@ -186,14 +192,14 @@ async function handleSaveCopy(options: {
 }
 
 // Renders "Manage Users" menu item.
-function menuManageUsers(doc: DocInfo, pageModel: DocPageModel) {
+function menuManageUsers(doc: DocInfo, pageModel: DocPageModel, options: { last?: boolean } = {}) {
   return [
     menuItem(() => manageUsers(doc, pageModel),
       roles.canEditAccess(doc.access) ? t("Manage users") : t("Access Details"),
       dom.cls("disabled", doc.isFork),
       testId("tb-share-option"),
     ),
-    menuDivider(),
+    options.last ? null : menuDivider(),
   ];
 }
 
