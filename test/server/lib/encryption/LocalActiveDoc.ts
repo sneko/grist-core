@@ -2,7 +2,7 @@
  * Tests the browser-side logic of encrypted documents: several "browsers", each with its own data
  * engine, editing one document through a relay that only ever sees ciphertext. Covers
  * collaboration, the ordering of changes, key replacement, private columns and tables, attachments,
- * and restoring and exporting documents.
+ * restoring and exporting documents, and forms.
  */
 import { TableDataAction } from "app/common/DocActions";
 import { makeAccessRuleActions } from "app/common/encryption/AccessRulesFromPrivacy";
@@ -11,12 +11,17 @@ import {
   decryptFile, EncryptedFileRef, encryptFile, makeFileIdent, parseFileIdent,
 } from "app/common/encryption/EncryptedAttachments";
 import {
+  decryptFormFile, decryptFormSpec, EncryptedFormKeys, encryptFormAnswer, encryptFormFile, encryptFormSpec,
+  generateFormKeys,
+} from "app/common/encryption/EncryptedForms";
+import {
   decryptBundle, decryptSnapshot, DocChangeBundle, encryptBundle,
 } from "app/common/encryption/EncryptedPayloads";
 import { base64ToBytes, bytesToBase64, MockKeyVault } from "app/common/encryption/EncryptionCrypto";
 import {
   DOC_SCOPE, EncryptedActionRecord, makeColumnScope, makeKeyId, tableTarget,
 } from "app/common/encryption/EncryptionTypes";
+import { buildFormSpec, FormAnswerHelpers, readFormAnswers } from "app/common/encryption/FormSpecs";
 import { fromKeyRecord, Keyring, MissingKeyError } from "app/common/encryption/Keyring";
 import { InvalidChange, LocalActiveDoc, LocalDocUserAction } from "app/common/encryption/LocalActiveDoc";
 import { addParsedTables, parseFileLocally } from "app/common/encryption/LocalImport";
@@ -1404,6 +1409,209 @@ describe("encryption/LocalActiveDoc", function() {
       const c2 = await join(relay, carol);
       await assert.isRejected(c2.doc.exportPlain(), /can read everything/);
       leave(relay, c2);
+    });
+  });
+
+  describe("forms", function() {
+    let relay: MemoryRelay;
+    let a: Participant;
+    let sectionId: number;
+    const keys: EncryptedFormKeys = { formId: "", publicKey: "", privateKey: "", linkKey: "" };
+    // Files sent with answers, as the server keeps them (encrypted by respondents).
+    const inboxFiles = new Map<string, Uint8Array>();
+
+    // What the member's browser does for reading answers (see DocConversion.makeFormAnswerHelpers()).
+    function formHelpers(p: Participant): FormAnswerHelpers {
+      return {
+        getPrivateKey: async (formKeys) => {
+          if (formKeys.privateKey) { return formKeys.privateKey; }
+          const sealed = formKeys.sealedPrivateKey!;
+          if (!sealed.keyIds.every(keyId => p.doc.keyring.holds(keyId))) { return null; }
+          const data = await p.doc.keyring.decryptWithAll(sealed.keyIds, base64ToBytes(sealed.data));
+          return new TextDecoder().decode(data);
+        },
+        storeFile: async (file, scope) => {
+          const data = await decryptFormFile(file.key, inboxFiles.get(file.fileId)!);
+          const { ciphertext, ref } = await encryptFile(p.doc.keyring, scope, data);
+          const { fileId } = await p.client.uploadFile(ciphertext);
+          return makeFileIdent({ fileId, ...ref });
+        },
+      };
+    }
+
+    before(async function() {
+      relay = await newRelay(bob);
+      a = await join(relay, alice, { create: true });
+      await a.doc.applyUserActions([
+        ["AddTable", "Contacts", [
+          { id: "Name", type: "Text", isFormula: false },
+          { id: "Age", type: "Numeric", isFormula: false },
+          { id: "Secret", type: "Text", isFormula: false },
+          { id: "Upper", type: "Text", isFormula: true, formula: "$Name.upper()" },
+        ]],
+      ]);
+      const tables = await tableValues(a, "_grist_Tables");
+      const tableRef = tables[2][tables[3].tableId.indexOf("Contacts")];
+      const result = await a.doc.applyUserActions([["CreateViewSection", tableRef, 0, "form", null, null]]);
+      sectionId = result.retValues[0].sectionRef;
+      const cols = await tableValues(a, "_grist_Tables_column");
+      await a.doc.createScopeKey(makeColumnScope(), [{ ...alice, vaultUserId: vaultIdFor(alice) }],
+        cols[2].find((_, i) => cols[3].colId[i] === "Secret" && cols[3].parentId[i] === tableRef), { compact: true });
+      Object.assign(keys, await generateFormKeys());
+    });
+
+    after(function() {
+      leave(relay, a);
+    });
+
+    it("gives respondents the form's questions, without private columns or formulas", async function() {
+      const spec = await buildFormSpec(a.doc.docData, a.doc.privacy, sectionId, keys,
+        async tableId => (await a.doc.fetchTable(tableId)).tableData);
+      const colIds = Object.values(spec.form.formFieldsById).map((f: any) => f.colId);
+      assert.sameMembers(colIds, ["Name", "Age"]);
+      assert.equal(spec.form.formTableId, "Contacts");
+      // Encrypted with the link key: the server can't read it, nor change it.
+      const encrypted = await encryptFormSpec(keys.linkKey, spec);
+      assert.notInclude(new TextDecoder().decode(encrypted), "Contacts");
+      assert.deepEqual(await decryptFormSpec(keys.linkKey, encrypted), spec);
+      encrypted[20] ^= 1;
+      await assert.isRejected(decryptFormSpec(keys.linkKey, encrypted));
+      const otherLinkKey = (await generateFormKeys()).linkKey;
+      await assert.isRejected(decryptFormSpec(otherLinkKey, await encryptFormSpec(keys.linkKey, spec)));
+    });
+
+    it("adds answers to the document, removing them from the inbox at the same time", async function() {
+      await a.doc.applyUserActions([["UpdateRecord", "_grist_Views_section", sectionId, {
+        shareOptions: JSON.stringify({ form: true, publish: true, encryptedForm: keys }),
+      }]]);
+      const answer = async (colValues: object) => bytesToBase64(await encryptFormAnswer(keys.publicKey,
+        { v: 1, tableId: "Contacts", colValues: colValues as any }));
+      relay.inbox.push(
+        { id: 1, formId: keys.formId, payload: await answer({ Name: "Zoe", Age: 31 }), timeMs: 0 },
+        // Values for columns that aren't in the form (here a private one) are left out.
+        { id: 2, formId: keys.formId, payload: await answer({ Name: "Yan", Secret: "intruder" }), timeMs: 0 },
+        // Not readable: dropped.
+        { id: 3, formId: keys.formId, payload: bytesToBase64(new Uint8Array(100)), timeMs: 0 },
+        // For a form that isn't the document's: dropped.
+        { id: 4, formId: "f".repeat(32), payload: await answer({ Name: "Xi" }), timeMs: 0 },
+      );
+      const added = await a.doc.importFormAnswers(entries => readFormAnswers(a.doc.docData, a.doc.privacy, entries,
+        formHelpers(a)));
+      assert.equal(added, 2);
+      assert.deepEqual(relay.inbox, []);
+      const rows = (await tableValues(a, "Contacts"))[3];
+      assert.deepEqual(rows.Name, ["Zoe", "Yan"]);
+      assert.deepEqual(rows.Secret, ["", ""]);
+      assert.deepEqual(rows.Upper, ["ZOE", "YAN"]);
+      // Members who joined later see them, as any change.
+      await giveKeys(relay, DOC_SCOPE, bob);
+      const b = await join(relay, bob);
+      assert.deepEqual((await tableValues(b, "Contacts"))[3].Name, ["Zoe", "Yan"]);
+      // An answer someone else added first isn't added twice.
+      relay.inbox.push({ id: 5, formId: keys.formId, payload: await answer({ Name: "Wu" }), timeMs: 0 });
+      await Promise.all([
+        a.doc.importFormAnswers(entries => readFormAnswers(a.doc.docData, a.doc.privacy, entries, formHelpers(a))),
+        b.doc.importFormAnswers(entries => readFormAnswers(b.doc.docData, b.doc.privacy, entries, formHelpers(b))),
+      ]);
+      await a.doc.sync();
+      assert.deepEqual((await tableValues(a, "Contacts"))[3].Name, ["Zoe", "Yan", "Wu"]);
+      leave(relay, b);
+    });
+
+    it("takes answers for private columns, and files, for members who can read them", async function() {
+      // Alice publishes the form with Secret in it: its private key is sealed with Secret's key.
+      const secretScope = a.doc.privacy.scopesOf("Contacts", "Secret")[0];
+      const keyIds = [a.doc.keyring.currentKeyId(secretScope)];
+      const sealedKeys: EncryptedFormKeys = { ...await generateFormKeys(), scopes: [secretScope] };
+      sealedKeys.sealedPrivateKey = { keyIds, data: bytesToBase64(await a.doc.keyring.encryptWithAll(keyIds,
+        new TextEncoder().encode(sealedKeys.privateKey))) };
+      delete sealedKeys.privateKey;
+      await a.doc.applyUserActions([
+        ["AddColumn", "Contacts", "Photo", { type: "Attachments", isFormula: false }],
+      ]);
+      const tables = await tableValues(a, "_grist_Tables");
+      const tableRef = tables[2][tables[3].tableId.indexOf("Contacts")];
+      const result = await a.doc.applyUserActions([["CreateViewSection", tableRef, 0, "form", null, null]]);
+      const formSection = result.retValues[0].sectionRef;
+      const cols = await tableValues(a, "_grist_Tables_column");
+      const photoRef = cols[2].find((_, i) => cols[3].parentId[i] === tableRef && cols[3].colId[i] === "Photo")!;
+      const fields = await tableValues(a, "_grist_Views_section_field");
+      if (!fields[2].some((_, i) => fields[3].parentId[i] === formSection && fields[3].colRef[i] === photoRef)) {
+        await a.doc.applyUserActions([["AddRecord", "_grist_Views_section_field", null,
+          { parentId: formSection, colRef: photoRef, parentPos: 100 }]]);
+      }
+      await a.doc.applyUserActions([["UpdateRecord", "_grist_Views_section", formSection, {
+        shareOptions: JSON.stringify({ form: true, publish: true, encryptedForm: sealedKeys }),
+      }]]);
+      const spec = await buildFormSpec(a.doc.docData, a.doc.privacy, formSection, sealedKeys,
+        async tableId => (await a.doc.fetchTable(tableId)).tableData);
+      assert.includeMembers(Object.values(spec.form.formFieldsById).map((f: any) => f.colId), ["Secret", "Photo"]);
+
+      // A respondent sends an answer, with a file.
+      const { key, payload } = await encryptFormFile(new TextEncoder().encode("%PDF resume"));
+      inboxFiles.set("1".repeat(32), payload);
+      relay.inbox.push({ id: 10, formId: sealedKeys.formId, timeMs: Date.now(), payload: bytesToBase64(
+        await encryptFormAnswer(sealedKeys.publicKey, { v: 1, tableId: "Contacts",
+          colValues: { Name: "Vic", Secret: "top secret", Photo: ["L", -1] },
+          files: [{ fileId: "1".repeat(32), key, name: "resume.pdf", size: 11 }] })) });
+
+      // Bob can't read Secret: he leaves the answer to others.
+      await giveKeys(relay, DOC_SCOPE, bob);
+      const b = await join(relay, bob);
+      assert.equal(await b.doc.importFormAnswers(entries => readFormAnswers(b.doc.docData, b.doc.privacy, entries,
+        formHelpers(b))), 0);
+      assert.lengthOf(relay.inbox, 1);
+      // Alice can.
+      assert.equal(await a.doc.importFormAnswers(entries => readFormAnswers(a.doc.docData, a.doc.privacy, entries,
+        formHelpers(a))), 1);
+      assert.deepEqual(relay.inbox, []);
+      const rows = (await tableValues(a, "Contacts"))[3];
+      assert.equal(rows.Secret[rows.Secret.length - 1], "top secret");
+      const photo = rows.Photo[rows.Photo.length - 1] as any[];
+      const attachments = await tableValues(a, "_grist_Attachments");
+      const index = attachments[2].indexOf(photo[1]);
+      assert.equal(attachments[3].fileName[index], "resume.pdf");
+      const ref = parseFileIdent(attachments[3].fileIdent[index] as string)!;
+      const fileData = await decryptFile(a.doc.keyring, ref, await a.client.fetchFile(ref.fileId));
+      assert.equal(new TextDecoder().decode(fileData), "%PDF resume");
+      // The private value stays sealed for others.
+      assert.notInclude(await readableWithDocKey(relay), "top secret");
+      await b.doc.sync();
+      const bRows = (await tableValues(b, "Contacts"))[3];
+      assert.equal(bRows.Secret[bRows.Secret.length - 1], LOCKED_CELL);
+
+      // Once Bob can read Secret, he adds answers too.
+      await giveKeys(relay, secretScope, bob);
+      await b.doc.refreshKeys();
+      relay.inbox.push({ id: 11, formId: sealedKeys.formId, timeMs: Date.now(), payload: bytesToBase64(
+        await encryptFormAnswer(sealedKeys.publicKey, { v: 1, tableId: "Contacts",
+          colValues: { Name: "Uma", Secret: "also secret" } })) });
+      assert.equal(await b.doc.importFormAnswers(entries => readFormAnswers(b.doc.docData, b.doc.privacy, entries,
+        formHelpers(b))), 1);
+      const bRows2 = (await tableValues(b, "Contacts"))[3];
+      assert.equal(bRows2.Secret[bRows2.Secret.length - 1], "also secret");
+      leave(relay, b);
+    });
+
+    it("adds answers despite private formulas of other tables naming the same columns", async function() {
+      // A private formula of another table naming "Name" doesn't keep Bob from adding answers.
+      await a.doc.applyUserActions([["AddTable", "Payroll", [
+        { id: "Name", type: "Text", isFormula: false },
+        { id: "Pay", type: "Numeric", isFormula: false },
+        { id: "Line", type: "Any", isFormula: true, formula: "$Name + str($Pay)" },
+      ]]]);
+      await a.doc.createScopeKey(makeColumnScope(), [{ ...alice, vaultUserId: vaultIdFor(alice) }],
+        await colRef(a, "Payroll", "Pay"));
+      await a.doc.applyUserActions([["UpdateRecord", "_grist_Views_section", sectionId, {
+        shareOptions: JSON.stringify({ form: true, publish: true, encryptedForm: keys }),
+      }]]);
+      const b = await join(relay, bob);
+      relay.inbox.push({ id: 20, formId: keys.formId, timeMs: 0, payload: bytesToBase64(await encryptFormAnswer(
+        keys.publicKey, { v: 1, tableId: "Contacts", colValues: { Name: "Tess", Age: 40 } })) });
+      assert.equal(await b.doc.importFormAnswers(entries => readFormAnswers(b.doc.docData, b.doc.privacy, entries,
+        formHelpers(b))), 1);
+      assert.include((await tableValues(b, "Contacts"))[3].Name, "Tess");
+      leave(relay, b);
     });
   });
 

@@ -7,7 +7,8 @@
 import { base64ToBytes, bytesToBase64 } from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, DocKeyInfo, DocKeyRecord, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedPushResult, EncryptedSnapshotRecord, EncryptionMember, isColumnScope, NewKeyRequest, ScopeBinding,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotRecord, EncryptionMember, isColumnScope, NewKeyRequest,
+  ScopeBinding,
 } from "app/common/encryption/EncryptionTypes";
 import { IEncryptionRelay, LocalActiveDoc } from "app/common/encryption/LocalActiveDoc";
 
@@ -29,6 +30,7 @@ export class MemoryRelay {
   // Every push attempt, in order, by member.
   public pushLog: { userId: number, baseActionNum: number, keyId: string, outcome: string }[] = [];
   public files = new Map<string, Base64>();
+  public inbox: EncryptedInboxEntry[] = [];
   // How many snapshots were saved along with key changes.
   public keyChangeSnapshots = 0;
   // Broadcasts can be held back, to simulate changes crossing in flight.
@@ -255,8 +257,16 @@ export class RelayClient implements IEncryptionRelay {
     return this._relay.actions.filter(a => a.actionNum > afterActionNum);
   }
 
-  public async pushAction(baseActionNum: number, keyId: string, payload: Base64) {
-    return this._relay.push(this, baseActionNum, keyId, payload);
+  public async pushAction(baseActionNum: number, keyId: string, payload: Base64,
+    options?: { consumeInbox?: number[] }) {
+    const consume = options?.consumeInbox || [];
+    // (As the server does: answers leave the inbox with the change, or the change is refused.)
+    if (!consume.every(id => this._relay.inbox.some(e => e.id === id))) {
+      return { accepted: false as const, head: this._relay.head };
+    }
+    const result = this._relay.push(this, baseActionNum, keyId, payload);
+    if (result.accepted) { this._relay.inbox = this._relay.inbox.filter(e => !consume.includes(e.id)); }
+    return result;
   }
 
   public async saveSnapshot(actionNum: number, keyId: string, payload: Uint8Array, options?: { compact?: boolean }) {
@@ -301,6 +311,14 @@ export class RelayClient implements IEncryptionRelay {
 
   public async restoreSnapshot(baseActionNum: number, keyId: string, payload: Uint8Array) {
     return this._relay.restore(this, baseActionNum, keyId, bytesToBase64(payload));
+  }
+
+  public async listInbox() {
+    return this._relay.inbox.slice(0, 200);
+  }
+
+  public async dropInbox(ids: number[]) {
+    this._relay.inbox = this._relay.inbox.filter(e => !ids.includes(e.id));
   }
 
   public async releaseScope(scope: string, baseActionNum: number, record?: Base64) {

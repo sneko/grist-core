@@ -787,6 +787,111 @@ describe("encryption/EncryptionRelay", function() {
     });
   });
 
+  describe("forms", function() {
+    it("serves published forms to anyone, and keeps their answers until added", async function() {
+      const formDocId = await owner.newDoc({ name: "forms", options: { encryption: { version: 1 } } }, wsId);
+      const alice = await connect("chimpy@getgrist.com");
+      const kiwi = await connect("kiwi@getgrist.com");
+      await call(alice, "openEncryptedDoc", formDocId);
+      await call(alice, "createEncryptionKey", formDocId,
+        { scope: DOC_SCOPE, keyId: "doc~f", baseActionNum: 0, wraps: [wrap(ids["chimpy@getgrist.com"])] });
+      await call(alice, "saveEncryptedSnapshot", formDocId, 0, "doc~f", b64("state0"));
+      await call(kiwi, "openEncryptedDoc", formDocId);
+      const formId = "a".repeat(32);
+      const url = `${home.serverUrl}/o/${ORG}/api/docs/${formDocId}/encrypted-forms/${formId}`;
+      // Not published yet.
+      assert.equal((await fetch(url)).status, 404);
+      // Only members who can edit publish forms.
+      await assert.isRejected(call(kiwi, "publishEncryptedForm", formDocId, formId, b64("spec")), /access/i);
+      await call(alice, "publishEncryptedForm", formDocId, formId, b64("spec"));
+      // Anyone gets it (it's encrypted with the key in the form's link).
+      const got = await fetch(url);
+      assert.deepEqual(await got.json(), { spec: b64("spec") });
+      // Anyone sends answers (encrypted for the document's members).
+      const post = (payload: string) => fetch(url, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ payload }),
+      });
+      assert.equal((await post(b64("answer1"))).status, 200);
+      assert.equal((await nextMessage(alice, "encryptedDocInbox"))?.data.docId, formDocId);
+      assert.equal((await post(b64("answer2"))).status, 200);
+      assert.equal((await post("not base64!")).status, 400);
+      // Members who can edit see the answers waiting; others don't.
+      await assert.isRejected(call(kiwi, "listEncryptedInbox", formDocId), /access/i);
+      const inbox = await call(alice, "listEncryptedInbox", formDocId);
+      assert.deepEqual(inbox.map((e: any) => [e.formId, e.payload]),
+        [[formId, b64("answer1")], [formId, b64("answer2")]]);
+      // They leave the inbox along with the change adding them, or the change is refused.
+      assert.deepEqual(await call(alice, "pushEncryptedAction", formDocId, 0, "doc~f", b64("c1"),
+        { consumeInbox: [inbox[0].id, 999] }), { accepted: false, head: 0 });
+      assert.lengthOf(await call(alice, "listEncryptedInbox", formDocId), 2);
+      assert.deepInclude(await call(alice, "pushEncryptedAction", formDocId, 0, "doc~f", b64("c1"),
+        { consumeInbox: [inbox[0].id] }), { accepted: true, actionNum: 1 });
+      await call(alice, "dropEncryptedInbox", formDocId, [inbox[1].id]);
+      // Files attached in answers are sent first, then tied to their answer, and go with it.
+      const fileResp = await fetch(`${url}/files`, { method: "POST", body: Buffer.from("encrypted file"),
+        headers: { "X-Requested-With": "XMLHttpRequest" } });
+      const { fileId } = await fileResp.json();
+      assert.match(fileId, /^[0-9a-f]{32}$/);
+      // (Not readable until its answer is sent.)
+      await assert.isRejected(call(alice, "fetchEncryptedInboxFile", formDocId, fileId, 0, 100), /not found/);
+      assert.equal((await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ payload: b64("answer4"), fileIds: ["0".repeat(32)] }) })).status, 400);
+      assert.equal((await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ payload: b64("answer4"), fileIds: [fileId] }) })).status, 200);
+      await assert.isRejected(call(kiwi, "fetchEncryptedInboxFile", formDocId, fileId, 0, 100), /access/i);
+      assert.deepEqual(await call(alice, "fetchEncryptedInboxFile", formDocId, fileId, 0, 100),
+        { payload: b64("encrypted file"), size: 14 });
+      const [entry] = await call(alice, "listEncryptedInbox", formDocId);
+      await call(alice, "dropEncryptedInbox", formDocId, [entry.id]);
+      await assert.isRejected(call(alice, "fetchEncryptedInboxFile", formDocId, fileId, 0, 100), /not found/);
+      assert.deepEqual(await call(alice, "listEncryptedInbox", formDocId), []);
+      // Unpublished forms aren't served anymore.
+      await call(alice, "unpublishEncryptedForm", formDocId, formId);
+      assert.equal((await fetch(url)).status, 404);
+      assert.equal((await post(b64("answer3"))).status, 404);
+      // Regular documents have no such forms.
+      assert.equal((await fetch(`${home.serverUrl}/o/${ORG}/api/docs/${plainDocId}/encrypted-forms/${formId}`)).status,
+        404);
+      await owner.deleteDoc(formDocId);
+    });
+
+    it("doesn't lose answers sent while the document's encryption is being removed", async function() {
+      const formDocId = await owner.newDoc({ name: "forms locked", options: { encryption: { version: 1 } } }, wsId);
+      const alice = await connect("chimpy@getgrist.com");
+      await call(alice, "openEncryptedDoc", formDocId);
+      await call(alice, "createEncryptionKey", formDocId,
+        { scope: DOC_SCOPE, keyId: "doc~l", baseActionNum: 0, wraps: [wrap(ids["chimpy@getgrist.com"])] });
+      await call(alice, "saveEncryptedSnapshot", formDocId, 0, "doc~l", b64("state0"));
+      const formId = "b".repeat(32);
+      await call(alice, "publishEncryptedForm", formDocId, formId, b64("spec"));
+      const url = `${home.serverUrl}/o/${ORG}/api/docs/${formDocId}/encrypted-forms/${formId}`;
+      const post = (payload: string) => fetch(url, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ payload }),
+      });
+      const postFile = () => fetch(`${url}/files`, { method: "POST", body: Buffer.from("encrypted file"),
+        headers: { "X-Requested-With": "XMLHttpRequest" } });
+      assert.equal((await post(b64("answer1"))).status, 200);
+
+      // While locked, answers (and their files) are refused: respondents try again later.
+      await call(alice, "beginDocDecryption", formDocId);
+      const refused = await post(b64("answer2"));
+      assert.equal(refused.status, 503);
+      assert.match((await refused.json()).error, /try again in a moment/);
+      assert.equal((await postFile()).status, 503);
+      // Answers still waiting must be added first: the server won't finish without.
+      await assert.isRejected(call(alice, "commitDocDecryption", formDocId, 0, b64("content")),
+        /Answers to forms arrived meanwhile/);
+      assert.deepEqual((await call(alice, "listEncryptedInbox", formDocId)).map((e: any) => e.payload),
+        [b64("answer1")]);
+
+      // Once unlocked, answers are taken again.
+      await call(alice, "unlockEncryptedDoc", formDocId);
+      assert.equal((await post(b64("answer3"))).status, 200);
+      assert.lengthOf(await call(alice, "listEncryptedInbox", formDocId), 2);
+      await owner.deleteDoc(formDocId);
+    });
+  });
+
   describe("conversion", function() {
     let regularDocId: string;
     let tables: any;

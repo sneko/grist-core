@@ -119,6 +119,17 @@ export interface EncryptedSnapshotInfo {
   timeMs: number;           // When it was saved.
 }
 
+/**
+ * An answer to a form of an encrypted document, encrypted for the form (see EncryptedForms.ts),
+ * waiting to be added to the document by a member who can edit it.
+ */
+export interface EncryptedInboxEntry {
+  id: number;
+  formId: string;
+  payload: Base64;
+  timeMs: number;
+}
+
 /** A payload as given to the server: inline, or uploaded by parts first (beginEncryptedUpload). */
 export type PayloadSource = Base64 | { uploadId: string };
 

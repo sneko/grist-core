@@ -322,6 +322,10 @@ export class EncryptionConversion {
     if (await this._relay.getHead(docId) !== baseActionNum) {
       throw new ApiError("The document changed meanwhile", 409);
     }
+    // Answers to forms are added before (they'd be lost with the encrypted file).
+    if (await this._relay.countInbox(docId) > 0) {
+      throw new ApiError("Answers to forms arrived meanwhile: please try again", 409);
+    }
     const payload = unmarshalValue(await gunzip(await this._relay.takePayload(client, docId, source)));
     const tables: { [tableId: string]: TableDataAction } = payload?.tables;
     if (!tables || typeof tables !== "object" || !tables._grist_Tables || !tables._grist_Tables_column) {

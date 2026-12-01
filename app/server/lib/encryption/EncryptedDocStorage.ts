@@ -14,7 +14,8 @@
  */
 import { ApiError } from "app/common/ApiError";
 import {
-  Base64, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedSnapshotInfo, EncryptedSnapshotRecord, PayloadSource,
+  Base64, ENCRYPTED_PART_BYTES, EncryptedActionRecord,
+  EncryptedInboxEntry, EncryptedSnapshotInfo, EncryptedSnapshotRecord, PayloadSource,
 } from "app/common/encryption/EncryptionTypes";
 import { IDocStorageManager } from "app/server/lib/IDocStorageManager";
 import log from "app/server/lib/log";
@@ -61,6 +62,24 @@ const CREATE_TABLES = `
     fileId TEXT PRIMARY KEY,
     payload BLOB NOT NULL,
     userId INTEGER,
+    timeMs INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS _gristsys_EncryptedForms (
+    formId TEXT PRIMARY KEY,
+    spec BLOB NOT NULL,
+    timeMs INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS _gristsys_EncryptedInbox (
+    id INTEGER PRIMARY KEY,
+    formId TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    timeMs INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS _gristsys_EncryptedInboxFiles (
+    fileId TEXT PRIMARY KEY,
+    formId TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    entryId INTEGER,
     timeMs INTEGER NOT NULL
   );
   CREATE TABLE IF NOT EXISTS _gristsys_EncryptedUploads (
@@ -265,6 +284,97 @@ export class EncryptedDocFile {
       "SELECT substr(payload, ?, ?) AS part FROM _gristsys_EncryptedFiles WHERE fileId = ?",
       offset + 1, length, fileId);
     return row ? toBase64(row.part) : null;
+  }
+
+  /** Publishes (or updates) a form, given its spec (encrypted with its link key). */
+  public async setForm(formId: string, spec: Base64): Promise<void> {
+    await this.db.run("INSERT OR REPLACE INTO _gristsys_EncryptedForms (formId, spec, timeMs) VALUES (?, ?, ?)",
+      formId, fromBase64(spec), Date.now());
+  }
+
+  public async removeForm(formId: string): Promise<void> {
+    await this.db.run("DELETE FROM _gristsys_EncryptedForms WHERE formId = ?", formId);
+  }
+
+  /** A published form's spec (encrypted), or null if it isn't published. */
+  public async getForm(formId: string): Promise<Base64 | null> {
+    const row = await this.db.get("SELECT spec FROM _gristsys_EncryptedForms WHERE formId = ?", formId);
+    return row ? toBase64(row.spec) : null;
+  }
+
+  /** Keeps an answer to a form (encrypted for the form), until added to the document. */
+  public async addToInbox(formId: string, payload: Base64): Promise<void> {
+    await this.db.run("INSERT INTO _gristsys_EncryptedInbox (formId, payload, timeMs) VALUES (?, ?, ?)",
+      formId, fromBase64(payload), Date.now());
+  }
+
+  /**
+   * Keeps a file attached in an answer to a form (encrypted by the respondent), until its answer is
+   * added to the document. Files of answers never sent are dropped after a while.
+   */
+  public async addInboxFile(formId: string, payload: Buffer): Promise<string> {
+    await this.db.run("DELETE FROM _gristsys_EncryptedInboxFiles WHERE entryId IS NULL AND timeMs < ?",
+      Date.now() - UPLOAD_EXPIRY_MS);
+    const fileId = crypto.randomBytes(16).toString("hex");
+    await this.db.run(
+      "INSERT INTO _gristsys_EncryptedInboxFiles (fileId, formId, payload, entryId, timeMs) VALUES (?, ?, ?, NULL, ?)",
+      fileId, formId, payload, Date.now());
+    return fileId;
+  }
+
+  /** Keeps an answer, with the files sent for it (which must be for the same form, and not used yet). */
+  public async addToInboxWithFiles(formId: string, payload: Base64, fileIds: string[]): Promise<void> {
+    await this.transaction(async () => {
+      await this.addToInbox(formId, payload);
+      const entryId = (await this.db.get("SELECT last_insert_rowid() AS id"))!.id;
+      for (const fileId of fileIds) {
+        const row = await this.db.get(
+          "SELECT 1 FROM _gristsys_EncryptedInboxFiles WHERE fileId = ? AND formId = ? AND entryId IS NULL",
+          fileId, formId);
+        if (!row) { throw new ApiError("Unknown file", 400); }
+        await this.db.run("UPDATE _gristsys_EncryptedInboxFiles SET entryId = ? WHERE fileId = ?", entryId, fileId);
+      }
+    });
+  }
+
+  /** Returns part of a file attached in an answer still in the inbox, with its size. */
+  public async readInboxFile(fileId: string, offset: number,
+    length: number): Promise<{ payload: Base64, size: number } |
+    null> {
+    const row = await this.db.get(
+      "SELECT substr(payload, ?, ?) AS part, length(payload) AS size FROM _gristsys_EncryptedInboxFiles " +
+      "WHERE fileId = ? AND entryId IS NOT NULL", offset + 1, length, fileId);
+    return row ? { payload: toBase64(row.part), size: row.size } : null;
+  }
+
+  /** How many bytes files waiting in the inbox take. */
+  public async getInboxFilesSize(): Promise<number> {
+    return (await this.db.get("SELECT SUM(length(payload)) AS size FROM _gristsys_EncryptedInboxFiles"))?.size || 0;
+  }
+
+  /** Answers waiting to be added to the document, oldest first (at most `limit`). */
+  public async getInbox(limit: number): Promise<EncryptedInboxEntry[]> {
+    const rows = await this.db.all(
+      "SELECT id, formId, payload, timeMs FROM _gristsys_EncryptedInbox ORDER BY id LIMIT ?", limit);
+    return rows.map(r => ({ id: r.id, formId: r.formId, payload: toBase64(r.payload), timeMs: r.timeMs }));
+  }
+
+  public async countInbox(): Promise<number> {
+    return (await this.db.get("SELECT COUNT(*) AS n FROM _gristsys_EncryptedInbox"))?.n || 0;
+  }
+
+  /** Removes answers from the inbox. Returns how many were there. */
+  public async removeFromInbox(ids: number[]): Promise<number> {
+    let removed = 0;
+    for (const id of ids) {
+      const before = await this.db.get("SELECT 1 FROM _gristsys_EncryptedInbox WHERE id = ?", id);
+      if (before) {
+        await this.db.run("DELETE FROM _gristsys_EncryptedInbox WHERE id = ?", id);
+        await this.db.run("DELETE FROM _gristsys_EncryptedInboxFiles WHERE entryId = ?", id);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   /** Starts an upload, for a payload too big for a single message. Returns its id. */

@@ -15,7 +15,7 @@ import { SectionItem } from "app/client/ui/SettingsLayout";
 import { hoverTooltip } from "app/client/ui/tooltips";
 import { basicButton, primaryButton, textButton } from "app/client/ui2018/buttons";
 import { labeledSquareCheckbox } from "app/client/ui2018/checkbox";
-import { testId, theme } from "app/client/ui2018/cssVars";
+import { colors, testId, theme } from "app/client/ui2018/cssVars";
 import { icon } from "app/client/ui2018/icons";
 import { confirmModal, cssModalBody, cssModalButtons, cssModalTitle, modal, saveModal } from "app/client/ui2018/modals";
 import { EncryptionMember } from "app/common/encryption/EncryptionTypes";
@@ -27,7 +27,7 @@ import { Computed, dom, DomContents, MultiHolder, Observable, styled } from "gra
 
 import type { GristDoc } from "app/client/components/GristDoc";
 import type { EncryptionSummary } from "app/client/encryption/DocConversion";
-import type { IDocEncryption, KeyGrantResult } from "app/client/encryption/types";
+import type { IDocEncryption, KeyGrantResult, WaitingAnswers } from "app/client/encryption/types";
 import type { ColumnRec } from "app/client/models/entities/ColumnRec";
 import type { TableRec } from "app/client/models/entities/TableRec";
 import type { ViewRec } from "app/client/models/entities/ViewRec";
@@ -49,7 +49,8 @@ function keysVersion(owner: MultiHolder, encryption: IDocEncryption): Observable
  * The "Private column" section of a column's settings: who can read the column, and (for owners)
  * the controls to change it.
  */
-export function buildColumnPrivacySection(owner: MultiHolder, gristDoc: GristDoc, column: ColumnRec): DomContents {
+export function buildColumnPrivacySection(owner: MultiHolder, gristDoc: GristDoc, column: ColumnRec,
+  options: { isQuestion?: boolean } = {}): DomContents {
   const encryption = getEncryption(gristDoc);
   if (!encryption) { return null; }
   const version = keysVersion(owner, encryption);
@@ -66,8 +67,13 @@ export function buildColumnPrivacySection(owner: MultiHolder, gristDoc: GristDoc
         ownScope: encryption.columnOwnScope(colRef),
         tableScope: tableRef ? encryption.tableScope(tableRef) : null,
       };
-    }, ({ scopes, colRef, ownScope, tableScope }) =>
-      buildColumnPrivacy(encryption, { scopes, colRef, ownScope, tableScope })),
+    }, ({ scopes, colRef, ownScope, tableScope }) => [
+      buildColumnPrivacy(encryption, { scopes, colRef, ownScope, tableScope }),
+      // (Forms of encrypted documents encrypt answers for those who can read them.)
+      (options.isQuestion && colRef && scopes.length > 0) ?
+        cssHint(t("Respondents can still answer it: only members who can read this column can read their answers."),
+          testId("question-private")) : null,
+    ]),
   ];
 }
 
@@ -285,6 +291,57 @@ export function buildPrivateTableMarker(owner: MultiHolder, gristDoc: GristDoc, 
     testId("table-private-marker")));
 }
 
+/**
+ * Under the title of widgets of forms, and of tables forms fill (for members who can edit the
+ * document): answers waiting to be added, and why this member can't add them, if they can't.
+ */
+export function buildWaitingAnswersAlert(owner: MultiHolder, gristDoc: GristDoc, sectionId: number): DomContents {
+  const encryption = getEncryption(gristDoc);
+  if (!encryption?.canEdit) { return null; }
+  const waiting = Observable.create<WaitingAnswers | null>(owner, null);
+  let refreshing = false;
+  const refresh = () => {
+    if (refreshing || owner.isDisposed()) { return; }
+    refreshing = true;
+    encryption.getWaitingAnswers(sectionId)
+      .then((w) => { if (!owner.isDisposed()) { waiting.set(w); } })
+      .catch(e => console.warn("[encryption] Could not list form answers waiting", e))
+      .finally(() => { refreshing = false; });
+  };
+  owner.autoDispose(encryption.inboxChanged.addListener(refresh));
+  owner.autoDispose(encryption.keysChanged.addListener(refresh));
+  // Someone else may add them (with a change to the document), while some are waiting.
+  const onDocAction = () => { if (waiting.get()?.count) { refresh(); } };
+  gristDoc.on("onDocUserAction", onDocAction);
+  owner.onDispose(() => gristDoc.off("onDocUserAction", onDocAction));
+  refresh();
+  return dom.maybe(use => use(waiting)?.count ? use(waiting) : null, (w) => {
+    // (The plural follows `count`; `number` is what's shown, e.g. "200+" when there may be more.)
+    const count = w.count;
+    const number = w.more ? `${w.count}+` : String(w.count);
+    // (Shown as text: i18next's HTML escaping would show apostrophes as "&#39;".)
+    const noEscape = { interpolation: { escapeValue: false } };
+    // E.g. "the column Staff › Salary, the table Payroll".
+    const missing = dom("span", (w.missing || []).flatMap((m, i) => [i > 0 ? ", " : null,
+      m.kind === "table" ? t("the table {{name}}", { name: cssColumnName(m.name) }) :
+        t("the column {{name}}", { name: cssColumnName(m.name) })]));
+    return cssWaitingAnswers(
+      cssWaitingAnswers.cls("-busy", !w.reason),
+      cssWaitingAnswersIcon(w.reason ? "Warning" : "Info"),
+      dom("div",
+        w.reason === "keys" ?
+          t("{{number}} form answers are waiting. Only editors or owners with access to {{missing}} can add them.",
+            { count, number, missing }) :
+          w.reason === "blocked" ?
+            t("{{number}} form answers are waiting. You can't add them. {{reason}}",
+              { count, number, reason: w.message, ...noEscape }) :
+            t("{{number}} form answers are waiting. Adding them…", { count, number }),
+      ),
+      testId("waiting-answers"),
+    );
+  });
+}
+
 /** A lock after the name of pages showing private tables, in the list of pages. */
 export function buildPrivatePageMarker(owner: MultiHolder, gristDoc: GristDoc, view: ViewRec): DomContents {
   const encryption = getEncryption(gristDoc);
@@ -324,6 +381,7 @@ function confirmDecryption(encryption: IDocEncryption) {
     explanation: cssExplanation(
       dom("p", t("The server will be able to read it again.")),
       dom("p", t("Private tables and columns become access rules, so members who couldn't read them still can't.")),
+      dom("p", t("Published forms are unpublished: their links stop working. Publish them again for new links.")),
     ),
   });
 }
@@ -591,4 +649,34 @@ const cssSnapshot = styled("div", `
 
 const cssSnapshotDetails = styled("div", `
   color: ${theme.lightText};
+`);
+
+const cssWaitingAnswers = styled("div.viewsection_alert", `
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border: 1px solid ${colors.warning};
+  border-radius: 4px;
+  background-color: color-mix(in srgb, ${colors.warning} 12%, ${theme.mainPanelBg});
+  color: ${theme.text};
+  line-height: 16px;
+  &-busy {
+    border-color: ${theme.pagePanelsBorder};
+    background-color: ${theme.mainPanelBg};
+  }
+`);
+
+const cssColumnName = styled("span", `
+  font-weight: 600;
+  white-space: nowrap;
+`);
+
+const cssWaitingAnswersIcon = styled(icon, `
+  flex: none;
+  --icon-color: ${colors.warning};
+  .${cssWaitingAnswers.className}-busy > & {
+    --icon-color: ${theme.lightText};
+  }
 `);

@@ -3671,7 +3671,8 @@
         "An earlier version of this document was restored: it needs reloading.": "An earlier version of this document was restored: it needs reloading.",
         "To encrypt a document, first enable encryption on your account.": "To encrypt a document, first enable encryption on your account.",
         "Attachment not found": "Attachment not found",
-        "This is not a link to a Google Drive file": "This is not a link to a Google Drive file"
+        "This is not a link to a Google Drive file": "This is not a link to a Google Drive file",
+        "Only members who can read the columns this form fills can publish it": "Only members who can read the columns this form fills can publish it"
     },
     "EncryptionUI": {
         "End-to-end encryption": "End-to-end encryption",
@@ -3747,7 +3748,16 @@
         "{{members}} can't read it until they enable encryption and an owner gives them access.": "{{members}} can't read it until they enable encryption and an owner gives them access.",
         "{{members}} can't read the copy until they enable encryption and an owner gives them access.": "{{members}} can't read the copy until they enable encryption and an owner gives them access.",
         "{{name}} (copy)": "{{name}} (copy)",
-        "Converting attachments…": "Converting attachments…"
+        "Converting attachments…": "Converting attachments…",
+        "Respondents can still answer it: only members who can read this column can read their answers.": "Respondents can still answer it: only members who can read this column can read their answers.",
+        "the column {{name}}": "the column {{name}}",
+        "the table {{name}}": "the table {{name}}",
+        "{{number}} form answers are waiting. Adding them…_one": "{{number}} form answer is waiting. Adding it…",
+        "{{number}} form answers are waiting. Adding them…_other": "{{number}} form answers are waiting. Adding them…",
+        "{{number}} form answers are waiting. Only editors or owners with access to {{missing}} can add them._one": "{{number}} form answer is waiting. Only editors or owners with access to {{missing}} can add it.",
+        "{{number}} form answers are waiting. Only editors or owners with access to {{missing}} can add them._other": "{{number}} form answers are waiting. Only editors or owners with access to {{missing}} can add them.",
+        "{{number}} form answers are waiting. You can't add them. {{reason}}_one": "{{number}} form answer is waiting. You can't add it. {{reason}}",
+        "{{number}} form answers are waiting. You can't add them. {{reason}}_other": "{{number}} form answers are waiting. You can't add them. {{reason}}"
     },
     "EncryptedAccessRules": {
         "Access rules": "Access rules",

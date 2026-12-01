@@ -61,7 +61,7 @@ import {
 import { base64ToBytes, bytesToBase64, KeyRecipient, sha256Hex } from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedPushResult, EncryptedSnapshotRecord, EncryptionKeysResult,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotRecord, EncryptionKeysResult,
   EncryptionMember, KeyChangeRecord, makeKeyId, NewKeyRequest,
 } from "app/common/encryption/EncryptionTypes";
 import { Keyring, MissingKeyError, TamperedKeysError } from "app/common/encryption/Keyring";
@@ -76,7 +76,9 @@ import isEqual from "lodash/isEqual";
 /** The server side of an encrypted document, as LocalActiveDoc needs it. */
 export interface IEncryptionRelay {
   fetchActions(afterActionNum: number): Promise<EncryptedActionRecord[]>;
-  pushAction(baseActionNum: number, keyId: string, payload: Base64): Promise<EncryptedPushResult>;
+  // With consumeInbox, answers to forms are removed from the inbox along with the change.
+  pushAction(baseActionNum: number, keyId: string, payload: Base64,
+    options?: { consumeInbox?: number[] }): Promise<EncryptedPushResult>;
   // Snapshots and files may be too big for a single message: the relay moves them by parts.
   saveSnapshot(actionNum: number, keyId: string, payload: Uint8Array, options?: { compact?: boolean }): Promise<void>;
   // The payload of a snapshot returned by opening the document, if it wasn't included.
@@ -91,6 +93,8 @@ export interface IEncryptionRelay {
   releaseScope(scope: string, baseActionNum: number, record?: Base64): Promise<EncryptedPushResult>;
   getSnapshot(actionNum: number): Promise<EncryptedSnapshotRecord>;
   restoreSnapshot(baseActionNum: number, keyId: string, payload: Uint8Array): Promise<EncryptedPushResult>;
+  listInbox(): Promise<EncryptedInboxEntry[]>;
+  dropInbox(ids: number[]): Promise<void>;
 }
 
 /** What GristDoc expects to receive for each change (see CommDocUserAction). */
@@ -194,6 +198,8 @@ const CURRENT_TIME_UPDATE_MS = 60 * 60 * 1000;
 interface PushFlags {
   internal?: boolean;
   skipIfEmpty?: boolean;
+  // Answers to forms the change adds (see importFormAnswers()).
+  consumeInbox?: number[];
 }
 
 /** Raised to stop retrying a push (see _retryOnConflict). */
@@ -315,6 +321,33 @@ export class LocalActiveDoc {
   public async applyUserActions(actions: UserAction[], options?: ApplyUAOptions): Promise<ApplyUAResult> {
     this._assertCanEdit();
     return this._exclusive(() => this._applyAndPush(actions, options || {}));
+  }
+
+  /**
+   * Adds answers to the document's forms, waiting in its inbox (see EncryptedForms.ts), as a
+   * change that removes them from the inbox at the same time. `read` decrypts the inbox entries
+   * given, and returns the user actions adding what can be added, and which entries can't (to be
+   * dropped). Answers this member can't add (e.g. requiring keys they don't hold) are left for
+   * others. Returns how many answers were added.
+   */
+  public async importFormAnswers(read: (entries: EncryptedInboxEntry[]) => Promise<{
+    actions: UserAction[], ids: number[], invalid: number[],
+  }>): Promise<number> {
+    if (!this.canEdit || !this._keyring.canUseScope(DOC_SCOPE)) { return 0; }
+    return this._exclusive(async () => {
+      for (let attempt = 1; attempt <= MAX_PUSH_ATTEMPTS; attempt++) {
+        const entries = await this._relay.listInbox();
+        if (entries.length === 0) { return 0; }
+        const { actions, ids, invalid } = await read(entries);
+        if (invalid.length > 0) { await this._relay.dropInbox(invalid); }
+        if (ids.length === 0) { return 0; }
+        const result = await this._tryApplyAndPush(actions, { desc: "Form answers" }, { consumeInbox: ids });
+        if (result !== CONFLICT) { return ids.length; }
+        // Someone else's change got in first, or they added these answers: see what's left.
+        await this._catchUp([]);
+      }
+      throw new Error(TOO_FAST_ERROR);
+    });
   }
 
   /** Redo (or undo, if `undo` is set) changes identified by number and hash. */
@@ -780,7 +813,7 @@ export class LocalActiveDoc {
       shared = await this._sealChange(bundle, changePrivacy, this._head + 1);
       payload = await encryptBundle(this._keyring, this._keyring.currentKeyId(DOC_SCOPE), shared);
       pushResult = await this._relay.pushAction(this._head, this._keyring.currentKeyId(DOC_SCOPE),
-        bytesToBase64(payload));
+        bytesToBase64(payload), flags.consumeInbox ? { consumeInbox: flags.consumeInbox } : undefined);
     } catch (e) {
       // We don't know if it got through. Revert locally, then check with the server: if it did
       // get through, we'll get it back from there like anyone else's change.

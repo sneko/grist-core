@@ -17,7 +17,10 @@
  *    files too big for a single message, by parts;
  *  - listEncryptedSnapshots, getEncryptedSnapshot and restoreEncryptedSnapshot bring back an
  *    earlier version of the document, which lockEncryptedDoc keeps others from changing meanwhile
- *    (see docLocks.ts, also used to convert documents, see EncryptionConversion.ts).
+ *    (see docLocks.ts, also used to convert documents, see EncryptionConversion.ts);
+ *  - publishEncryptedForm and the encrypted-forms endpoints (see addFormEndpoints) serve forms to
+ *    whoever has their link and keep their encrypted answers in an inbox, which members' browsers
+ *    add to the document (see EncryptedForms.ts).
  *
  * Access is checked on every call, against the document's regular permissions: viewers can read,
  * editors holding the document key can also write. Keys can only be given out by owners holding
@@ -28,8 +31,8 @@ import { ApiError } from "app/common/ApiError";
 import { CommEncryptionMessage } from "app/common/CommTypes";
 import {
   Base64, DOC_SCOPE, DocKeyRecord, DocLockInfo, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult, EncryptionMember,
-  isColumnScope, isEncryptedDoc, isValidTarget, NewKeyRequest, targetTableRef,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult,
+  EncryptionMember, isColumnScope, isEncryptedDoc, isValidTarget, NewKeyRequest, targetTableRef,
 } from "app/common/encryption/EncryptionTypes";
 import { Features } from "app/common/Features";
 import { ANONYMOUS_USER_EMAIL, EVERYONE_EMAIL, getRealAccess } from "app/common/UserAPI";
@@ -44,11 +47,13 @@ import {
 } from "app/server/lib/encryption/EncryptedDocStorage";
 import { encryptionUserIdFor, getMaxEncryptedDocSize } from "app/server/lib/encryption/encryptionConfig";
 import { EncryptionStore } from "app/server/lib/encryption/EncryptionStore";
+import { expressWrap } from "app/server/lib/expressWrap";
 import { getGoogleAuth } from "app/server/lib/GoogleAuth";
 import { IDocNotificationManager } from "app/server/lib/IDocNotificationManager";
 import { IDocStorageManager } from "app/server/lib/IDocStorageManager";
 import log from "app/server/lib/log";
 
+import * as express from "express";
 import { In } from "typeorm";
 
 import type { EncryptionConversion } from "app/server/lib/encryption/EncryptionConversion";
@@ -67,6 +72,26 @@ export interface EncryptedDocInit {
   snapshot: PayloadSource;
 }
 
+/** Options of pushEncryptedAction. */
+export interface PushOptions {
+  // Answers to forms that the change adds to the document (see EncryptedForms.ts): removed from
+  // the inbox along with it.
+  consumeInbox?: number[];
+}
+
+// Limits for forms of encrypted documents: size of a form and of an answer (base64), answers
+// waiting per document, answers handled at once, and answers taken per minute from one address
+// for one document.
+const MAX_FORM_SPEC_LENGTH = 4e6;
+const MAX_ANSWER_LENGTH = 1e6;
+const MAX_INBOX = 10000;
+const MAX_INBOX_BATCH = 200;
+// Files attached in answers: how many per answer, how big each, and how much in all waiting.
+const MAX_ANSWER_FILES = 20;
+const MAX_ANSWER_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_INBOX_FILES_BYTES = 500 * 1024 * 1024;
+const ANSWERS_PER_MINUTE = 30;
+
 export const Deps = {
   // Locks of documents (e.g. while converting them) are released if their holder stops renewing
   // them (they do it regularly) for this long, e.g. if their browser got closed.
@@ -82,6 +107,26 @@ class Refused extends Error {
   constructor(public head: number) { super("refused"); }
 }
 
+/** Counts recent events by key, to limit how many happen per minute. */
+class RateLimiter {
+  private _counts = new Map<string, { count: number, resetAt: number }>();
+  constructor(private _perMinute: number) {}
+
+  public allow(key: string): boolean {
+    const now = Date.now();
+    if (this._counts.size > 10000) {
+      for (const [k, v] of this._counts) { if (v.resetAt < now) { this._counts.delete(k); } }
+    }
+    const entry = this._counts.get(key);
+    if (!entry || entry.resetAt < now) {
+      this._counts.set(key, { count: 1, resetAt: now + 60000 });
+      return true;
+    }
+    entry.count++;
+    return entry.count <= this._perMinute;
+  }
+}
+
 export class EncryptionRelay {
   // Set when documents can be converted to and from encryption (see EncryptionConversion.ts).
   public conversions?: EncryptionConversion;
@@ -89,6 +134,7 @@ export class EncryptionRelay {
   private _storage: EncryptedDocStorage;
   // For each docId, the clients that have it open.
   private _subscribers = new Map<string, Map<Client, Subscription>>();
+  private _answersLimiter = new RateLimiter(ANSWERS_PER_MINUTE);
 
   constructor(private _dbManager: HomeDBManager, storageManager: IDocStorageManager,
     private _notifier?: IDocNotificationManager) {
@@ -102,8 +148,8 @@ export class EncryptionRelay {
       closeEncryptedDoc: (client: Client, docId: string) => this.closeDoc(client, docId),
       fetchEncryptedActions: (client: Client, docId: string, afterActionNum: number) =>
         this.fetchActions(client, docId, afterActionNum),
-      pushEncryptedAction: (client: Client, docId: string, baseActionNum: number, keyId: string, payload: Base64) =>
-        this.pushAction(client, docId, baseActionNum, keyId, payload),
+      pushEncryptedAction: (client: Client, docId: string, baseActionNum: number, keyId: string, payload: Base64,
+        options?: PushOptions) => this.pushAction(client, docId, baseActionNum, keyId, payload, options),
       saveEncryptedSnapshot: (client: Client, docId: string, actionNum: number, keyId: string,
         payload: PayloadSource, options?: { compact?: boolean }) =>
         this.saveSnapshot(client, docId, actionNum, keyId, payload, options),
@@ -140,6 +186,14 @@ export class EncryptionRelay {
       getGoogleDriveToken: (client: Client, docId: string, code: string) =>
         this.getGoogleDriveToken(client, docId, code),
       renewDocLock: (client: Client, docId: string) => this.renewLock(client, docId),
+      publishEncryptedForm: (client: Client, docId: string, formId: string, spec: Base64) =>
+        this.publishForm(client, docId, formId, spec),
+      unpublishEncryptedForm: (client: Client, docId: string, formId: string) =>
+        this.unpublishForm(client, docId, formId),
+      listEncryptedInbox: (client: Client, docId: string) => this.listInbox(client, docId),
+      dropEncryptedInbox: (client: Client, docId: string, ids: number[]) => this.dropInbox(client, docId, ids),
+      fetchEncryptedInboxFile: (client: Client, docId: string, fileId: string, offset: number, length: number) =>
+        this.fetchInboxFile(client, docId, fileId, offset, length),
       beginEncryptedUpload: (client: Client, docId: string) => this.beginUpload(client, docId),
       appendEncryptedUpload: (client: Client, docId: string, uploadId: string, seq: number, chunk: Base64) =>
         this.appendUpload(client, docId, uploadId, seq, chunk),
@@ -202,7 +256,12 @@ export class EncryptionRelay {
   }
 
   public async pushAction(client: Client, docId: string, baseActionNum: number, keyId: string,
-    payload: Base64): Promise<EncryptedPushResult> {
+    payload: Base64, options: PushOptions = {}): Promise<EncryptedPushResult> {
+    const consume = options?.consumeInbox;
+    if (consume !== undefined && (!Array.isArray(consume) || consume.length > MAX_INBOX_BATCH ||
+      !consume.every(id => Number.isInteger(id)))) {
+      throw new ApiError("Invalid inbox entries", 400);
+    }
     const auth = await this._authorize(client, docId, "editors");
     checkPayload(payload);
     baseActionNum = checkActionNum(baseActionNum);
@@ -216,9 +275,18 @@ export class EncryptionRelay {
     }
     // Only members holding the key can make changes others can read.
     await this._requireHolder(docId, userId, keyId);
-    const result = await this._storage.withDoc(docId, { write: true }, async (file) => {
+    const result = await this._storage.withDoc(docId, { write: true }, file => file.transaction(async () => {
       await this._checkSize(auth, file, payload.length);
-      return file.appendAction(baseActionNum, { kind: "change", keyId, payload, userId });
+      const appended = await file.appendAction(baseActionNum, { kind: "change", keyId, payload, userId });
+      // Answers to forms the change adds to the document leave the inbox with it (if another
+      // member's browser added them already, the change is refused).
+      if (appended.accepted && consume && await file.removeFromInbox(consume) !== consume.length) {
+        throw new Refused(appended.action.actionNum - 1);
+      }
+      return appended;
+    })).catch((e) => {
+      if (e instanceof Refused) { return { accepted: false as const, head: e.head }; }
+      throw e;
     });
     if (!result.accepted) { return result; }
     this._broadcast(docId, client, { type: "encryptedDocAction", data: { docId, action: result.action } });
@@ -580,6 +648,119 @@ export class EncryptionRelay {
     });
   }
 
+  /**
+   * Publishes a form (or updates it), given its spec, encrypted with its link key (see
+   * EncryptedForms.ts). Anyone with its link can then get it, and send answers.
+   */
+  public async publishForm(client: Client, docId: string, formId: string, spec: Base64): Promise<void> {
+    const auth = await this._authorize(client, docId, "editors");
+    this._requireUserId(client);
+    checkFormId(formId);
+    checkPayload(spec);
+    if (spec.length > MAX_FORM_SPEC_LENGTH) { throw new ApiError("This form is too big", 413); }
+    await this._storage.withDoc(docId, { write: true }, async (file) => {
+      await this._checkSize(auth, file, spec.length);
+      await file.setForm(formId, spec);
+    });
+  }
+
+  public async unpublishForm(client: Client, docId: string, formId: string): Promise<void> {
+    await this._authorize(client, docId, "editors");
+    checkFormId(formId);
+    await this._storage.withDoc(docId, { write: true }, file => file.removeForm(formId));
+  }
+
+  /** Answers to forms waiting to be added to the document (for members who can edit it). */
+  public async listInbox(client: Client, docId: string): Promise<EncryptedInboxEntry[]> {
+    await this._authorize(client, docId, "editors");
+    return this._storage.withDoc(docId, { write: false }, file => file.getInbox(MAX_INBOX_BATCH));
+  }
+
+  /** Returns part of a file attached in an answer waiting in the inbox (see addFormEndpoints()). */
+  public async fetchInboxFile(client: Client, docId: string, fileId: string, offset: number,
+    length: number): Promise<{ payload: Base64, size: number }> {
+    await this._authorize(client, docId, "editors");
+    if (typeof fileId !== "string" || !/^[0-9a-f]{32}$/.test(fileId)) { throw new ApiError("Invalid file", 400); }
+    checkRange(offset, length);
+    const result = await this._storage.withDoc(docId, { write: false },
+      file => file.readInboxFile(fileId, offset, length));
+    if (!result) { throw new ApiError("File not found", 404); }
+    return result;
+  }
+
+  /** Drops answers that can't be added to the document (e.g. not readable). */
+  public async dropInbox(client: Client, docId: string, ids: number[]): Promise<void> {
+    await this._authorize(client, docId, "editors");
+    if (!Array.isArray(ids) || ids.length > MAX_INBOX_BATCH || !ids.every(id => Number.isInteger(id))) {
+      throw new ApiError("Invalid inbox entries", 400);
+    }
+    await this._storage.withDoc(docId, { write: true }, file => file.removeFromInbox(ids));
+  }
+
+  /**
+   * Serves published forms of encrypted documents to anyone with their link, and takes their
+   * answers (see EncryptedForms.ts): the server only sees ciphertext.
+   *   GET /api/docs/:docId/encrypted-forms/:formId -> { spec }
+   *   POST /api/docs/:docId/encrypted-forms/:formId { payload, fileIds? } -> stores an answer
+   *   POST /api/docs/:docId/encrypted-forms/:formId/files (the encrypted file) -> { fileId }, for
+   *     files attached in an answer, sent before it (with their ids in its fileIds)
+   */
+  public addFormEndpoints(app: express.Application) {
+    const getForm = async (docId: string, formId: string) => {
+      const doc = await this._dbManager.getRawDocById(docId).catch(() => null);
+      if (!doc || !isEncryptedDoc(doc) || doc.removedAt || !/^[0-9a-f]{32}$/.test(formId)) { return null; }
+      return this._storage.withDoc(docId, { write: false }, file => file.getForm(formId));
+    };
+    const notFound = () => new ApiError("Form not found", 404, { code: "FormNotFound" });
+    app.get("/api/docs/:docId/encrypted-forms/:formId", expressWrap(async (req, res) => {
+      const spec = await getForm(req.params.docId, req.params.formId);
+      if (!spec) { throw notFound(); }
+      res.set("Cache-Control", "no-store").json({ spec });
+    }));
+    const jsonBody = express.json({ limit: "2mb" });
+    app.post("/api/docs/:docId/encrypted-forms/:formId", jsonBody, expressWrap(async (req, res) => {
+      const { docId, formId } = req.params;
+      const payload = req.body?.payload;
+      const fileIds = req.body?.fileIds ?? [];
+      checkPayload(payload);
+      if (payload.length > MAX_ANSWER_LENGTH) { throw new ApiError("This answer is too big", 413); }
+      if (!Array.isArray(fileIds) || fileIds.length > MAX_ANSWER_FILES ||
+        !fileIds.every(id => typeof id === "string" && /^[0-9a-f]{32}$/.test(id))) {
+        throw new ApiError("Invalid files", 400);
+      }
+      if (!this._answersLimiter.allow(`${req.ip} ${docId}`)) {
+        throw new ApiError("Too many answers sent: please try again later", 429);
+      }
+      if (!await getForm(docId, formId)) { throw notFound(); }
+      await this._storage.withDoc(docId, { write: true }, async (file) => {
+        assertFormsOpen(docId);
+        if (await file.countInbox() >= MAX_INBOX) {
+          throw new ApiError("This form can't take more answers for now: please try again later", 429);
+        }
+        await file.addToInboxWithFiles(formId, payload, fileIds);
+      });
+      this._broadcast(docId, null, { type: "encryptedDocInbox", data: { docId } });
+      res.json({ ok: true });
+    }));
+    const rawBody = express.raw({ type: () => true, limit: MAX_ANSWER_FILE_BYTES + 1024 });
+    app.post("/api/docs/:docId/encrypted-forms/:formId/files", rawBody, expressWrap(async (req, res) => {
+      const { docId, formId } = req.params;
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) { throw new ApiError("No file", 400); }
+      if (!this._answersLimiter.allow(`${req.ip} ${docId} files`)) {
+        throw new ApiError("Too many files sent: please try again later", 429);
+      }
+      if (!await getForm(docId, formId)) { throw notFound(); }
+      const fileId = await this._storage.withDoc(docId, { write: true }, async (file) => {
+        assertFormsOpen(docId);
+        if (await file.getInboxFilesSize() + req.body.length > MAX_INBOX_FILES_BYTES) {
+          throw new ApiError("This form can't take more files for now: please try again later", 429);
+        }
+        return file.addInboxFile(formId, req.body);
+      });
+      res.json({ fileId });
+    }));
+  }
+
   /** The snapshots the server keeps of the document (that it can be restored to). */
   public async listSnapshots(client: Client, docId: string): Promise<EncryptedSnapshotInfo[]> {
     await this._authorize(client, docId, "viewers");
@@ -729,6 +910,11 @@ export class EncryptionRelay {
 
   public async getHead(docId: string) {
     return this._getHead(docId);
+  }
+
+  /** How many answers to forms are waiting to be added to the document. */
+  public async countInbox(docId: string): Promise<number> {
+    return this._storage.withDoc(docId, { write: false }, file => file.countInbox());
   }
 
   /** The bytes of a payload sent by a member, for the document they locked. */
@@ -946,6 +1132,10 @@ function checkRecord(record: unknown): asserts record is Base64 {
   if (record.length > MAX_KEY_LENGTH) { throw new ApiError("Invalid key change record", 400); }
 }
 
+function checkFormId(formId: unknown): asserts formId is string {
+  if (typeof formId !== "string" || !/^[0-9a-f]{32}$/.test(formId)) { throw new ApiError("Invalid form", 400); }
+}
+
 function checkPayloadSource(source: unknown): asserts source is PayloadSource {
   if (typeof source === "string") { return checkPayload(source); }
   checkUploadId((source as any)?.uploadId);
@@ -989,5 +1179,16 @@ function checkWraps(wraps: unknown, options: { withKeyId: boolean }): asserts wr
       (options.withKeyId && typeof w.keyId !== "string")) {
       throw new ApiError("Invalid key", 400);
     }
+  }
+}
+
+/**
+ * Answers to forms aren't taken while the document is locked (e.g. while an owner removes its
+ * encryption: the answers waiting are added to it first, so later ones would be lost). Done with
+ * the document's file held, so that an answer is either stored before the lock, or refused.
+ */
+function assertFormsOpen(docId: string) {
+  if (getDocLock(docId)) {
+    throw new ApiError("This form can't take answers right now: please try again in a moment", 503);
   }
 }

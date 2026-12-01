@@ -12,32 +12,46 @@
  *  4. Follow changes from other browsers, as the server forwards them.
  *
  * It also offers what the rest of the client needs to manage private columns and tables (see
- * EncryptionUI.ts), to restore, copy or decrypt the document (see DocConversion.ts), and its
- * encrypted attachments.
+ * EncryptionUI.ts), to restore, copy or decrypt the document (see DocConversion.ts), its
+ * encrypted attachments, and its forms (see EncryptedForms.ts).
  */
 import { Comm } from "app/client/components/Comm";
-import { copyDocument, decryptDocument, ProgressCallback } from "app/client/encryption/DocConversion";
+import {
+  copyDocument, decryptDocument, makeFormAnswerHelpers, ProgressCallback,
+} from "app/client/encryption/DocConversion";
 import { downloadFromDrive, driveFileIdFromUrl } from "app/client/encryption/driveImport";
 import { getKeyVault } from "app/client/encryption/keyVaults";
 import { isLockedHere, lockingHere, showLockOverlay } from "app/client/encryption/lockOverlay";
-import { IDocEncryption, KeyGrantResult } from "app/client/encryption/types";
+import { IDocEncryption, KeyGrantResult, WaitingAnswers } from "app/client/encryption/types";
 import { WorkerEngine } from "app/client/encryption/WorkerEngine";
 import { makeT } from "app/client/lib/localization";
 import { checkBrowserUploadSizeLimit } from "app/client/lib/uploads";
 import { reportError, reportMessage } from "app/client/models/errors";
+import { urlState } from "app/client/models/gristUrlState";
 import { bigBasicButton, bigPrimaryButton } from "app/client/ui2018/buttons";
 import { cssModalBody, cssModalButtons, cssModalTitle, modal } from "app/client/ui2018/modals";
 import { ActiveDocAPI } from "app/common/ActiveDocAPI";
-import { CommEncryptedDocAction, CommEncryptedDocKeys, CommEncryptedDocLock } from "app/common/CommTypes";
+import {
+  CommEncryptedDocAction, CommEncryptedDocInbox, CommEncryptedDocKeys, CommEncryptedDocLock,
+} from "app/common/CommTypes";
 import { CellValue } from "app/common/DocActions";
 import { OpenLocalDocResult } from "app/common/DocListAPI";
+import { EncryptionAccessError } from "app/common/encryption/ColumnPrivacy";
 import { decryptFile, encryptFile, makeFileIdent, parseFileIdent } from "app/common/encryption/EncryptedAttachments";
-import { base64ToBytes, bytesToBase64, IKeyVault, KeyRecipient } from "app/common/encryption/EncryptionCrypto";
+import {
+  EncryptedFormKeys, encryptFormSpec, generateFormKeys, makeEncryptedFormShareKey,
+} from "app/common/encryption/EncryptedForms";
+import {
+  base64ToBytes, bytesToBase64, IKeyVault, KeyRecipient, utf8Encode,
+} from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, DocKeyRecord, DocLockInfo, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult, EncryptionMember,
-  makeColumnScope, makeKeyId, NewKeyRequest, PayloadSource, tableTarget,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult,
+  EncryptionMember, makeColumnScope, makeKeyId, NewKeyRequest, PayloadSource, tableTarget,
 } from "app/common/encryption/EncryptionTypes";
+import {
+  buildFormSpec, getFormScopes, getFormShareOptions, getPublishedForms, readFormAnswers,
+} from "app/common/encryption/FormSpecs";
 import { Keyring } from "app/common/encryption/Keyring";
 import {
   DocRestoredError, IEncryptionRelay, InvalidChange, LocalActiveDoc, LocalDocUserAction, NeedsReloadError,
@@ -49,6 +63,9 @@ import { User } from "app/common/User";
 
 import { Semaphore } from "async-mutex";
 import { Disposable, dom, Emitter } from "grainjs";
+import isEqual from "lodash/isEqual";
+import omit from "lodash/omit";
+import uniqBy from "lodash/uniqBy";
 
 const t = makeT("EncryptedDocSession");
 
@@ -62,6 +79,9 @@ const MAX_PARALLEL_ATTACHMENT_FETCHES = 4;
 // docFDs for encrypted documents are made up locally; negative ones never collide with the
 // server's.
 let _nextDocFD = -1;
+
+// How many answers to forms the server lists at once (see EncryptionRelay.listInbox()).
+const MAX_INBOX_LISTED = 200;
 
 /**
  * How the encryption provider identifies a member (needed to give them keys), if it can: the server
@@ -81,9 +101,18 @@ export class CommRelay implements IEncryptionRelay {
     return this._call("fetchEncryptedActions", afterActionNum);
   }
 
-  public pushAction(baseActionNum: number, keyId: string, payload: Base64): Promise<EncryptedPushResult> {
-    return this._call("pushEncryptedAction", baseActionNum, keyId, payload);
+  public pushAction(baseActionNum: number, keyId: string, payload: Base64,
+    options?: { consumeInbox?: number[] }): Promise<EncryptedPushResult> {
+    return this._call("pushEncryptedAction", baseActionNum, keyId, payload, ...(options ? [options] : []));
   }
+
+  public listInbox(): Promise<EncryptedInboxEntry[]> { return this._call("listEncryptedInbox"); }
+  public dropInbox(ids: number[]): Promise<void> { return this._call("dropEncryptedInbox", ids); }
+  public publishForm(formId: string, spec: Base64): Promise<void> {
+    return this._call("publishEncryptedForm", formId, spec);
+  }
+
+  public unpublishForm(formId: string): Promise<void> { return this._call("unpublishEncryptedForm", formId); }
 
   public async saveSnapshot(actionNum: number, keyId: string, payload: Uint8Array, options?: { compact?: boolean }) {
     await this._call("saveEncryptedSnapshot", actionNum, keyId, await this._send(payload), options || {});
@@ -247,6 +276,8 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   public openTimings: OpenStepTiming[] = [];
   // Emitted when keys or members change, or which columns are private.
   public readonly keysChanged = this.autoDispose(new Emitter());
+  // Emitted when answers to forms arrive, get added, or can't be (see getWaitingAnswers()).
+  public readonly inboxChanged = this.autoDispose(new Emitter());
 
   private _reviewMembers?: () => void;
   private _localDoc: LocalActiveDoc;
@@ -260,6 +291,12 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   // Decrypted attachments, as blob URLs: most recently used last.
   private _attachmentUrls = new Map<number, Promise<string>>();
   private _attachmentFetches = new Semaphore(MAX_PARALLEL_ATTACHMENT_FETCHES);
+  private _importScheduled = false;
+  // Why adding answers to forms was last refused, if it was (see getWaitingAnswers()).
+  private _importBlocked: string | null = null;
+  private _formSyncTimer?: ReturnType<typeof setTimeout>;
+  // What respondents of each form were last given (as JSON), by formId.
+  private _uploadedSpecs = new Map<string, string>();
 
   private constructor(
     private _comm: Comm,
@@ -277,10 +314,18 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this._comm.stopListening(this._comm, "encryptedDocAction", this._onDocAction);
       this._comm.stopListening(this._comm, "encryptedDocKeys", this._onDocKeys);
       this._comm.stopListening(this._comm, "encryptedDocLock", this._onDocLock);
+      this._comm.stopListening(this._comm, "encryptedDocInbox", this._onInbox);
+      if (this._formSyncTimer) { clearTimeout(this._formSyncTimer); }
       this._lockOverlay?.close();
       this._comm.stopListening(this._comm, "clientConnect", this._onConnect);
       for (const url of this._attachmentUrls.values()) { url.then(u => URL.revokeObjectURL(u)).catch(() => {}); }
     });
+    // Published forms follow changes of which columns are private (see _syncForms()).
+    this.autoDispose(this.keysChanged.addListener(() => {
+      if (this._localDoc && getPublishedForms(this._localDoc.docData).length > 0) { this._syncFormsSoon(); }
+      // (Answers waiting may be for keys this member just got.)
+      if (this._localDoc) { this._importAnswersSoon(); }
+    }));
   }
 
   public get canEdit() { return this._localDoc.canEdit; }
@@ -323,6 +368,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
         UPDATE_CURRENT_TIME_MS / 6 + Math.random() * 60 * 1000);
     }
     this._offerPendingKeys().catch(e => console.warn("Encryption: could not check members' keys", e));
+    this._importAnswersSoon();
   }
 
   /** Serves the ActiveDocAPI method `name` for this document. */
@@ -612,6 +658,91 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return url;
   }
 
+  /**
+   * Publishes a form section as an encrypted form (see EncryptedForms.ts): gives it keys (kept in
+   * the document) if it has none yet, and stores what respondents get, encrypted, on the server.
+   */
+  public async publishForm(sectionId: number): Promise<void> {
+    const options = getFormShareOptions(this._localDoc.docData, sectionId);
+    let keys = options.encryptedForm || await generateFormKeys();
+    // Answers filling private columns are only for members who can read them: the form's private
+    // key gets sealed with their keys (those this member holds: fields of others are left out).
+    const scopes = this._formScopes(sectionId);
+    if (!this._isFormSealedFor(keys, scopes)) {
+      const privateKey = await makeFormAnswerHelpers(this._relay, this._keyring).getPrivateKey(keys);
+      if (!privateKey) { throw new Error(t("Only members who can read the columns this form fills can publish it")); }
+      const rest = omit(keys, "privateKey", "sealedPrivateKey");
+      const keyIds = scopes.map(scope => this._keyring.currentKeyId(scope));
+      keys = scopes.length === 0 ? { ...rest, privateKey, scopes: [] } : {
+        ...rest, scopes,
+        sealedPrivateKey: {
+          keyIds, data: bytesToBase64(await this._keyring.encryptWithAll(keyIds, utf8Encode(privateKey))),
+        },
+      };
+    }
+    await this._localDoc.applyUserActions([["UpdateRecord", "_grist_Views_section", sectionId, {
+      shareOptions: JSON.stringify({ ...options, form: true, publish: true, encryptedForm: keys }),
+    }]], { desc: "Publish form" });
+    await this._uploadFormSpec(sectionId, keys);
+  }
+
+  /** Stops taking answers to a form (answers sent before still get added to the document). */
+  public async unpublishForm(sectionId: number): Promise<void> {
+    const options = getFormShareOptions(this._localDoc.docData, sectionId);
+    if (options.encryptedForm) { await this._relay.unpublishForm(options.encryptedForm.formId); }
+    await this._localDoc.applyUserActions([["UpdateRecord", "_grist_Views_section", sectionId, {
+      shareOptions: JSON.stringify({ ...options, publish: false }),
+    }]], { desc: "Unpublish form" });
+  }
+
+  /**
+   * Answers waiting to be added to the document (for members who can edit it), to what a widget
+   * shows: to its form, or for other widgets, to the forms filling its table. Also why this
+   * member's browser doesn't add them, if it can't: "keys" if they fill private columns the member
+   * can't read (`columns` says which), "blocked" if adding them was refused (`message` says why,
+   * e.g. a calculation the member can't do).
+   */
+  public async getWaitingAnswers(sectionId: number): Promise<WaitingAnswers> {
+    const forms = this.canEdit ? this._formsFilling(sectionId) : [];
+    if (forms.length === 0) { return { count: 0, more: false, reason: null }; }
+    const entries = await this._relay.listInbox();
+    const more = entries.length >= MAX_INBOX_LISTED;
+    const waiting = forms.filter(keys => entries.some(e => e.formId === keys.formId));
+    const count = entries.filter(e => waiting.some(keys => keys.formId === e.formId)).length;
+    if (count === 0) { return { count, more, reason: null }; }
+    const helpers = makeFormAnswerHelpers(this._relay, this._keyring);
+    const unreadable: EncryptedFormKeys[] = [];
+    for (const keys of waiting) {
+      if (!await helpers.getPrivateKey(keys)) { unreadable.push(keys); }
+    }
+    if (unreadable.length > 0) {
+      // (Named as members made them private: whole tables, or columns.)
+      const tables = this._localDoc.docData.getMetaTable("_grist_Tables");
+      const scopes = unreadable.flatMap(keys => keys.scopes || []).filter(scope => !this._keyring.canUseScope(scope));
+      const missing = scopes.flatMap((scope): { kind: "table" | "column", name: string }[] => {
+        const tableRef = this._keyring.boundTableRefs().find(ref => this._keyring.currentScopeOfTable(ref) === scope);
+        if (tableRef) { return [{ kind: "table" as const, name: tables.getRecord(tableRef)?.tableId || "" }]; }
+        return this.privacy.columnsOfScope(scope)
+          .filter(c => this.privacy.getColumn(c.tableId, c.colId)?.ownScopes.includes(scope))
+          .map(c => ({ kind: "column" as const, name: this._columnLabel(c.tableId, c.colId) }));
+      });
+      return { count, more, reason: "keys",
+        missing: uniqBy(missing.filter(m => m.name), m => `${m.kind}:${m.name}`) };
+    }
+    if (this._importBlocked) { return { count, more, reason: "blocked", message: this._importBlocked }; }
+    return { count, more, reason: null };
+  }
+
+  /** The link to a published form (with its link key, after "#"). */
+  public getFormUrl(sectionId: number): string | null {
+    const keys = getFormShareOptions(this._localDoc.docData, sectionId).encryptedForm;
+    if (!keys) { return null; }
+    const url = urlState().makeUrl({
+      doc: undefined, form: { shareKey: makeEncryptedFormShareKey(this._docId, keys.formId), vsId: sectionId },
+    });
+    return `${url}#${keys.linkKey}`;
+  }
+
   /** Whether the user can read all of the document (needed to decrypt or copy it). */
   public get canReadAll() { return this._localDoc.canReadAll; }
 
@@ -698,6 +829,28 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return [...new Set(columns.map(c => this._keyring.currentScopeOf(c.id)).filter((s): s is string => Boolean(s)))];
   }
 
+  // The forms whose answers go to what a widget shows: its own if it's a form, or else the forms
+  // filling its table (published or not: answers sent before unpublishing still get added).
+  private _formsFilling(sectionId: number): EncryptedFormKeys[] {
+    const docData = this._localDoc.docData;
+    const sections = docData.getMetaTable("_grist_Views_section");
+    const section = sections.getRecord(sectionId);
+    if (!section) { return []; }
+    const formSections = section.parentKey === "form" ? [section] :
+      sections.filterRecords({ tableRef: section.tableRef, parentKey: "form" });
+    return formSections.map(s => getFormShareOptions(docData, s.id).encryptedForm)
+      .filter((keys): keys is EncryptedFormKeys => Boolean(keys));
+  }
+
+  // "Table › Column", as members see it.
+  private _columnLabel(tableId: string, colId: string): string {
+    const docData = this._localDoc.docData;
+    const table = docData.getMetaTable("_grist_Tables").findRecord("tableId", tableId);
+    const column = table && docData.getMetaTable("_grist_Tables_column").filterRecords({ parentId: table.id })
+      .find(c => c.colId === colId);
+    return `${tableId} › ${column?.label || colId}`;
+  }
+
   private async _makePublic(scope: string | null): Promise<void> {
     if (!scope) { return; }
     await this._localDoc.releaseScope(scope);
@@ -752,6 +905,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     this._comm.listenTo(this._comm, "encryptedDocAction", this._onDocAction);
     this._comm.listenTo(this._comm, "encryptedDocKeys", this._onDocKeys);
     this._comm.listenTo(this._comm, "encryptedDocLock", this._onDocLock);
+    this._comm.listenTo(this._comm, "encryptedDocInbox", this._onInbox);
     this._comm.listenTo(this._comm, "clientConnect", this._onConnect);
   }
 
@@ -774,6 +928,85 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this._track(this._localDoc.receiveAction(message.data.action));
     }
   };
+
+  private _onInbox = (message: CommEncryptedDocInbox) => {
+    if (message.data.docId !== this._docId || this.isDisposed() || this._paused) { return; }
+    this.inboxChanged.emit();
+    this._importAnswersSoon();
+  };
+
+  // Answers to forms are added to the document by members who can edit it, as soon as any of them
+  // has it open (and can add them).
+  private _importAnswersSoon() {
+    if (!this.canEdit || this._importScheduled) { return; }
+    this._importScheduled = true;
+    setTimeout(() => {
+      this._importScheduled = false;
+      if (this.isDisposed()) { return; }
+      // (Owners first bring forms up to date: answers filling columns made private since a form was
+      // last published are only read once it is, see _syncForms().)
+      const formsSynced = this.isOwner ? this._syncForms() : Promise.resolve();
+      this._track(formsSynced.then(() => this._localDoc.importFormAnswers(entries =>
+        readFormAnswers(this._localDoc.docData, this._localDoc.privacy, entries,
+          makeFormAnswerHelpers(this._relay, this._keyring)),
+      )).then(() => { this._importBlocked = null; }).catch((e) => {
+        // Answers this member can't add (e.g. they'd need keys they don't hold) are left for others.
+        if (e instanceof EncryptionAccessError) {
+          console.warn("[encryption] Leaving form answers to members with access", e);
+          this._importBlocked = e.message;
+        } else {
+          throw e;
+        }
+      }).finally(() => this.inboxChanged.emit()));
+    }, 500);
+  }
+
+  // Published forms get what respondents see updated after changes made here.
+  private _syncFormsSoon() {
+    if (!this.canEdit || this._formSyncTimer) { return; }
+    this._formSyncTimer = setTimeout(() => {
+      this._formSyncTimer = undefined;
+      if (this.isDisposed()) { return; }
+      this._syncForms().catch(e => console.warn("[encryption] Could not update published forms", e));
+    }, 2000);
+  }
+
+  private async _syncForms() {
+    for (const { sectionId, keys } of getPublishedForms(this._localDoc.docData)) {
+      // Members who can't read all the columns it fills leave it to those who can (what they'd
+      // give respondents would lack what they can't read).
+      if (!getFormScopes(this._localDoc.docData, this._localDoc.privacy, sectionId)
+        .every(scope => this._keyring.canUseScope(scope))) { continue; }
+      // Columns it fills became private (or public), or their keys changed: owners publish it again,
+      // so that answers stay readable by those (and only those) who can read these columns.
+      if (this.isOwner && !this._isFormSealedFor(keys, this._formScopes(sectionId))) {
+        await this.publishForm(sectionId);
+      } else {
+        await this._uploadFormSpec(sectionId, keys);
+      }
+    }
+  }
+
+  // The scopes of the private columns a form fills, that this member holds (see publishForm()).
+  private _formScopes(sectionId: number): string[] {
+    return getFormScopes(this._localDoc.docData, this._localDoc.privacy, sectionId)
+      .filter(scope => this._keyring.canUseScope(scope));
+  }
+
+  // Whether a form's private key is sealed with the current keys of the given scopes.
+  private _isFormSealedFor(keys: EncryptedFormKeys, scopes: string[]): boolean {
+    return isEqual(scopes, keys.scopes || []) &&
+      isEqual(scopes.map(scope => this._keyring.currentKeyId(scope)), keys.sealedPrivateKey?.keyIds || []);
+  }
+
+  private async _uploadFormSpec(sectionId: number, keys: EncryptedFormKeys) {
+    const spec = await buildFormSpec(this._localDoc.docData, this._localDoc.privacy, sectionId, keys,
+      async tableId => (await this._localDoc.fetchTable(tableId)).tableData);
+    const json = JSON.stringify(spec);
+    if (this._uploadedSpecs.get(keys.formId) === json) { return; }
+    await this._relay.publishForm(keys.formId, bytesToBase64(await encryptFormSpec(keys.linkKey, spec)));
+    this._uploadedSpecs.set(keys.formId, json);
+  }
 
   // Someone locked the document for a while (e.g. to restore an earlier version), or unlocked it.
   private _onDocLock = (message: CommEncryptedDocLock) => {
@@ -831,6 +1064,9 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   }
 
   private _emitDocUserAction(action: LocalDocUserAction) {
+    if (action.fromSelf && this._localDoc && getPublishedForms(this._localDoc.docData).length > 0) {
+      this._syncFormsSoon();
+    }
     this._comm.trigger("docUserAction", {
       type: "docUserAction",
       docFD: this.docFD,

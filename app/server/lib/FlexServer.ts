@@ -1777,6 +1777,7 @@ export class FlexServer implements GristServer {
       this._encryptionRelay = new EncryptionRelay(this._dbManager, this.getStorageManager(),
         this.getDocNotificationManager());
       this._encryptionRelay.registerCommMethods(this._comm);
+      this._encryptionRelay.addFormEndpoints(this.app);
       new EncryptionConversion(this._dbManager, this.getStorageManager(), docManager, this._encryptionRelay)
         .registerCommMethods(this._comm);
     }

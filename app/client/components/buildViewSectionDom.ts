@@ -1,6 +1,6 @@
 import BaseView from "app/client/components/BaseView";
 import { GristDoc } from "app/client/components/GristDoc";
-import { buildPrivateTableMarker } from "app/client/encryption/EncryptionUI";
+import { buildPrivateTableMarker, buildWaitingAnswersAlert } from "app/client/encryption/EncryptionUI";
 import { makeT } from "app/client/lib/localization";
 import { ViewRec, ViewSectionRec } from "app/client/models/DocModel";
 import { filterBar } from "app/client/ui/FilterBar";
@@ -128,6 +128,7 @@ export function buildViewSectionDom(options: {
           dom.create(viewSectionMenu, gristDoc, vs),
         ),
     )),
+    dom.create(buildWaitingAnswersAlert, gristDoc, sectionRowId),
     hideTitleControls === true ? null : dom.create(filterBar, gristDoc, vs),
     dom.maybe<BaseView | null>(vs.viewInstance, viewInstance => [
       dom("div.view_data_pane_container.flexvbox",

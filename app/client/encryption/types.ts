@@ -23,6 +23,8 @@ export interface IDocEncryption {
   readonly userId: number | null;
   // Emitted when keys or members change, or which columns are private.
   readonly keysChanged: Emitter;
+  /** Emitted when answers to forms arrive, get added, or can't be (see getWaitingAnswers()). */
+  readonly inboxChanged: Emitter;
   /** Whether the user can read all of the document (needed to decrypt or copy it). */
   readonly canReadAll: boolean;
   /** The scopes whose keys are needed to read a column (empty if anyone can). */
@@ -56,6 +58,13 @@ export interface IDocEncryption {
   importFiles(files: File[]): Promise<string[]>;
   /** Imports a Google Drive file (downloaded by the browser, given the user's authorization code). */
   importFromGoogleDrive(url: string, code: string): Promise<string[]>;
+  /** Publishes a form section as an encrypted form (see EncryptedForms.ts). */
+  publishForm(sectionId: number): Promise<void>;
+  unpublishForm(sectionId: number): Promise<void>;
+  /** Answers to a form waiting to be added, and why this member doesn't add them if it can't. */
+  getWaitingAnswers(sectionId: number): Promise<WaitingAnswers>;
+  /** The link to a published form (including its link key). */
+  getFormUrl(sectionId: number): string | null;
   /** The versions the document can be restored to, newest first. */
   listSnapshots(): Promise<(EncryptedSnapshotInfo & { userName: string })[]>;
   /** Restores a version of the document (by an owner who can read all of it). Reloads the page. */
@@ -67,4 +76,13 @@ export interface IDocEncryption {
     onProgress: (fraction: number, step: string) => void): Promise<{ waitingMembers: string[] }>;
   /** Builds an Excel workbook in the browser: one sheet per [name, header, rows]. */
   exportXlsx(sheets: [string, string[], CellValue[][]][]): Promise<Uint8Array>;
+}
+
+export interface WaitingAnswers {
+  count: number;
+  more: boolean;          // There may be more than `count` (the server lists a limited number).
+  reason: "keys" | "blocked" | null;
+  // For "keys": the private tables and columns the member can't read (as members made them private).
+  missing?: { kind: "table" | "column", name: string }[];
+  message?: string;       // For "blocked": why adding them was refused.
 }

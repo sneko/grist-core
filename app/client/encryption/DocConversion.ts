@@ -19,15 +19,20 @@ import {
   BlobTable, ColumnPrivacy, MetaContext, MetaRows, sealTables,
 } from "app/common/encryption/ColumnPrivacy";
 import { decryptFile, encryptFile, makeFileIdent, parseFileIdent } from "app/common/encryption/EncryptedAttachments";
+import { decryptFormFile } from "app/common/encryption/EncryptedForms";
 import { encryptSnapshot, marshalValue, unmarshalValue } from "app/common/encryption/EncryptedPayloads";
-import { base64ToBytes, bytesToBase64, gunzip, gzip, IKeyVault } from "app/common/encryption/EncryptionCrypto";
+import {
+  base64ToBytes, bytesToBase64, gunzip, gzip, IKeyVault, utf8Decode,
+} from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, DocKeyRecord, ENCRYPTED_PART_BYTES, EncryptionMember, makeColumnScope, makeKeyId,
 } from "app/common/encryption/EncryptionTypes";
+import { FormAnswerHelpers, readFormAnswers } from "app/common/encryption/FormSpecs";
 import { Keyring } from "app/common/encryption/Keyring";
 import { LocalActiveDoc } from "app/common/encryption/LocalActiveDoc";
 import { SealedCells } from "app/common/encryption/SealedCells";
 import { EncryptionClientConfig } from "app/common/gristUrls";
+import { safeJsonParse } from "app/common/gutil";
 
 /** What encrypting a document did, beyond encrypting it. */
 export interface EncryptionSummary {
@@ -179,10 +184,20 @@ export async function decryptDocument(relay: CommRelay, docId: string, localDoc:
     onProgress(0, "start");
     await relay.call("beginDocDecryption");
     try {
+      // Answers to forms still waiting are added first (the inbox goes with the encrypted document).
+      await localDoc.importFormAnswers(entries => readFormAnswers(localDoc.docData, localDoc.privacy, entries,
+        makeFormAnswerHelpers(relay, keyring)));
       const members = await relay.listMembers();
       const content = await localDoc.exportPlain(makeAccessRuleActions(localDoc.docData, localDoc.privacy, keyring,
         members));
       const tables = content.tables;
+      // Forms of encrypted documents don't apply to regular ones (and their keys mustn't go to the server).
+      setColumn(tables._grist_Views_section, "shareOptions", (_rowId, value) => {
+        const options = safeJsonParse(String(value || ""), null);
+        if (!options?.encryptedForm) { return value; }
+        delete options.encryptedForm;
+        return JSON.stringify({ ...options, publish: false });
+      });
 
       // Attachments, decrypted.
       const attachments = tables._grist_Attachments;
@@ -335,6 +350,30 @@ async function sealInitialSnapshot(tables: Tables, privacy: ColumnPrivacy, keyri
     v: 1, actionNum: 0, tables: sealed, ...(blobs.blobs.length > 0 ? { blobs: blobs.blobs } : {}),
     keyHistory: await keyring.initHistory(),
   });
+}
+
+/** What reading answers to forms needs (see FormSpecs.readFormAnswers()). */
+export function makeFormAnswerHelpers(relay: CommRelay, keyring: Keyring): FormAnswerHelpers {
+  return {
+    getPrivateKey: async (keys) => {
+      if (keys.privateKey) { return keys.privateKey; }
+      if (!keys.sealedPrivateKey) { return null; }
+      if (!keys.sealedPrivateKey.keyIds.every(keyId => keyring.holds(keyId))) { return null; }
+      return utf8Decode(await keyring.decryptWithAll(keys.sealedPrivateKey.keyIds,
+        base64ToBytes(keys.sealedPrivateKey.data)));
+    },
+    storeFile: async (file, scope) => {
+      const first: { payload: Base64, size: number } =
+        await relay.call("fetchEncryptedInboxFile", file.fileId, 0, ENCRYPTED_PART_BYTES);
+      const payload = first.size <= ENCRYPTED_PART_BYTES ? base64ToBytes(first.payload) :
+        await relay.receive(first.size, async (offset, length) => offset === 0 ? first.payload :
+          (await relay.call("fetchEncryptedInboxFile", file.fileId, offset, length)).payload);
+      const data = await decryptFormFile(file.key, payload);
+      const { ciphertext, ref } = await encryptFile(keyring, scope, data);
+      const { fileId } = await relay.uploadFile(ciphertext);
+      return makeFileIdent({ fileId, ...ref });
+    },
+  };
 }
 
 /**

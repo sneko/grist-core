@@ -1,7 +1,7 @@
 /**
  * Encrypted documents, in the browser: creation, editing, private columns and tables, attachments,
- * imports and exports, and the guarantee that the server only ever stores ciphertext. Uses the mock
- * provider (hardcoded key) in place of a real key provider.
+ * imports and exports, forms, and the guarantee that the server only ever stores ciphertext. Uses
+ * the mock provider (hardcoded key) in place of a real key provider.
  */
 import { decryptBundle, decryptSnapshot } from "app/common/encryption/EncryptedPayloads";
 import { MockKeyVault } from "app/common/encryption/EncryptionCrypto";
@@ -648,6 +648,55 @@ describe("EncryptedDocuments", function() {
       }, 10000);
     });
 
+    it("shows answers to forms waiting for a member who can read their private columns", async function() {
+      // The owner publishes a form filling Salary (private to them), then closes the document.
+      await switchTo(ownerWindow);
+      await gu.openPage("Staff");
+      await gu.addNewSection("Form", "Staff");
+      await driver.findWait(".test-forms-publish", 5000).click();
+      if (await driver.find(".test-modal-confirm").isPresent()) { await driver.find(".test-modal-confirm").click(); }
+      await gu.waitForServer();
+      const shareButton = await driver.findWait(".test-forms-share", 5000);
+      await gu.scrollIntoView(shareButton);
+      await shareButton.click();
+      const formUrl = await driver.findWait(".test-forms-link", 5000).getAttribute("value");
+      await gu.sendKeys(Key.ESCAPE);
+      await driver.get("about:blank");
+
+      await gu.onNewTab(async () => {
+        await driver.get(formUrl);
+        await driver.findWait('input[name="Name"]', 10000).click();
+        await gu.sendKeys("Cleo");
+        await driver.find('input[name="Salary"]').click();
+        await gu.sendKeys("48000");
+        await driver.find('button[type="submit"]').click();
+        await driver.findWait(".test-form-success-page", 10000);
+      });
+
+      // The editor can't read Salary: their browser leaves the answer, and says why.
+      await switchTo(editorWindow);
+      await gu.openPage("Staff");
+      // On the form, and on the table it fills.
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await driver.findAll(".test-waiting-answers", e => e.getText()), [
+          "1 form answer is waiting. Only editors or owners with access to the column Staff › Salary can add it.",
+          "1 form answer is waiting. Only editors or owners with access to the column Staff › Salary can add it.",
+        ]);
+      }, 10000);
+
+      // Once the owner opens the document, their browser adds it.
+      await switchTo(ownerWindow);
+      const session = await gu.session().user("user1").teamSite.addLogin();
+      await session.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await switchTo(editorWindow);
+      await gu.waitToPass(async () => {
+        assert.isFalse(await driver.find(".test-waiting-answers").isPresent());
+        assert.include(await gu.getVisibleGridCells({ section: "STAFF", cols: ["Name"], rowNums: [1, 2, 3] }),
+          "Cleo");
+      }, 20000);
+    });
+
     it("gives owners access to all private tables and columns", async function() {
       // The editor can't read Salary, until made an owner: owners have access to everything.
       await switchTo(editorWindow);
@@ -820,11 +869,77 @@ describe("EncryptedDocuments", function() {
       await waitForValues(["alpha", "beta"]);
     });
 
-    it("makes an encrypted document regular again", async function() {
+    it("takes answers to forms, encrypted for the document's members", async function() {
+      await gu.addNewSection("Form", "Table1");
+      await driver.findWait(".test-forms-publish", 5000).click();
+      if (await driver.find(".test-modal-confirm").isPresent()) {
+        await driver.find(".test-modal-confirm").click();
+      }
+      await gu.waitForServer();
+      const shareButton = await driver.findWait(".test-forms-share", 5000);
+      await gu.scrollIntoView(shareButton);
+      await shareButton.click();
+      const formUrl = await driver.findWait(".test-forms-link", 5000).getAttribute("value");
+      assert.match(formUrl, /\/forms\/encrypted\.[A-Za-z0-9]+\.[0-9a-f]{32}\/\d+#[\w-]+$/);
+      await gu.sendKeys(Key.ESCAPE);
+      // Without the key in its link (or with another one), the form can't be read.
+      for (const brokenUrl of [formUrl.split("#")[0], formUrl.replace(/#.*/, "#" + "A".repeat(43))]) {
+        await gu.onNewTab(async () => {
+          await driver.get(brokenUrl);
+          await driver.findWait(".test-form-error-page-text", 10000);
+          assert.isFalse(await driver.find('input[name="A"]').isPresent());
+        });
+      }
+      await gu.onNewTab(async () => {
+        await driver.get(formUrl);
+        await driver.findWait('input[name="A"]', 10000).click();
+        await gu.sendKeys("from the form");
+        await driver.find('button[type="submit"]').click();
+        await driver.findWait(".test-form-success-page", 10000);
+      });
+      // The owner's browser, which has the document open, adds the answer.
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ section: "TABLE1", cols: ["A"], rowNums: [1, 2, 3] }),
+          ["alpha", "beta", "from the form"]);
+      }, 20000);
+      assert.notInclude(await allStoredText(docId), "from the form");
+
+      // A question can be made private from the form: respondents still answer it, and the form
+      // follows (it's published again), but only members who can read it get the answers.
       // (Document history was left open in the right panel.)
       if (await driver.find(".test-right-tool-close").isPresent()) {
         await driver.find(".test-right-tool-close").click();
       }
+      await driver.findContent(".active_section .test-forms-label", /^C\*?$/).click();
+      await gu.openColumnPanel();
+      await gu.wipeToasts();
+      await driver.findWait(".test-panel-question-privacy .test-column-make-private", 5000).click();
+      await driver.findWait(".test-modal-confirm", 2000).click();
+      await driver.findWait(".test-question-private", 10000);
+      await gu.onNewTab(async () => {
+        await gu.waitToPass(async () => {
+          await driver.get(formUrl);
+          await driver.findWait('input[name="C"]', 5000);
+        }, 20000);
+        await driver.find('input[name="A"]').click();
+        await gu.sendKeys("second");
+        await driver.find('input[name="C"]').click();
+        await gu.sendKeys("private answer");
+        await driver.find('button[type="submit"]').click();
+        await driver.findWait(".test-form-success-page", 10000);
+      });
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ section: "TABLE1", cols: ["A", "C"], rowNums: [4] }),
+          ["second", "private answer"]);
+      }, 20000);
+      assert.notInclude(await readableWithDocKeys(docId), "private answer");
+      // (Back to how it was, for what follows.)
+      await driver.findContent(".active_section .test-forms-label", /^C\*?$/).click();
+      await driver.findWait(".test-panel-question-privacy .test-column-make-public", 5000).click();
+      await gu.waitForServer();
+    });
+
+    it("makes an encrypted document regular again", async function() {
       await driver.find(".test-tools-settings").click();
       for (const close of await driver.findAll(".test-notifier-toast-close")) { await close.click(); }
       await driver.findWait(".test-encryption-decrypt", 5000).click();
@@ -832,7 +947,8 @@ describe("EncryptedDocuments", function() {
       await gu.waitToPass(async () => {
         assert.isNull((await ownerApi.getDoc(docId)).options?.encryption ?? null);
       }, 30000);
-      assert.deepEqual((await ownerApi.getDocAPI(docId).getRows("Table1")).A, ["alpha", "beta"]);
+      assert.deepEqual((await ownerApi.getDocAPI(docId).getRows("Table1")).A,
+        ["alpha", "beta", "from the form", "second"]);
       // It reopens as a regular document.
       await gu.waitToPass(async () => {
         assert.isTrue(await driver.find(".test-encryption-encrypt").isDisplayed());

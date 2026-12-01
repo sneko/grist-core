@@ -70,9 +70,8 @@ export function makeViewLayoutMenu(viewSection: ViewSectionRec, isReadonly: bool
   };
 
   const isCard = (use: UseCB) => use(viewSection.widgetType) === WidgetType.Card;
-  // (Forms take submissions through the server, which can't write to encrypted documents.)
   const showCreateForm = (use: UseCB) => use(viewSection.widgetType) === WidgetType.Table &&
-    Boolean(viewRec.getRowId()) && !isReadonly && !gristDoc.docComm.isEncrypted;
+    Boolean(viewRec.getRowId()) && !isReadonly;
 
   return [
     dom.maybe(isCard, () => contextMenu),
