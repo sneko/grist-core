@@ -49,6 +49,9 @@ export function buildEncryptedAccessRules(owner: MultiHolder, gristDoc: GristDoc
         id: "encryption-roles",
         name: t("Roles"),
         description: t(`Viewers can only view. Editors and owners can change what they have access to. Owners manage members and privacy.`),
+        value: cssSmallButton(t("Manage users"),
+          dom.on("click", () => encryption.reviewMembers()),
+          testId("acl-encrypted-manage-users")),
       }),
     ]),
     SectionCard(t("Private tables and columns"), [

@@ -1707,7 +1707,12 @@
         "Your {{resourceType}} will be accessible to anyone with the link, whether shared directly or found through a search engine. \n Ensure that your {{resourceType}} does not contain sensitive data before sharing.": "Your {{resourceType}} will be accessible to anyone with the link, whether shared directly or found through a search engine. \n Ensure that your {{resourceType}} does not contain sensitive data before sharing.",
         "Configure notifications": "Configure notifications",
         "Invitation emails are not enabled on this installation.": "Invitation emails are not enabled on this installation.",
-        "Invitation emails are not sent on Grist Community edition.": "Invitation emails are not sent on Grist Community edition."
+        "Invitation emails are not sent on Grist Community edition.": "Invitation emails are not sent on Grist Community edition.",
+        "Accept": "Accept",
+        "Accepting…": "Accepting…",
+        "Added before they enabled encryption. Once they have, an owner accepts them here.": "Added before they enabled encryption. Once they have, an owner accepts them here.",
+        "Enabled encryption since being added": "Enabled encryption since being added",
+        "Waiting for encryption": "Waiting for encryption"
     },
     "SearchModel": {
         "Search all pages": "Search all pages",
@@ -3648,7 +3653,14 @@
         "Your account is not known to the encryption service": "Your account is not known to the encryption service",
         "A change by another member contained invalid private values, which are shown as locked.": "A change by another member contained invalid private values, which are shown as locked.",
         "Reload to see it": "Reload to see it",
-        "You were given access to more of this document.": "You were given access to more of this document."
+        "You were given access to more of this document.": "You were given access to more of this document.",
+        "Could not give access to private tables and columns to {{members}}.": "Could not give access to private tables and columns to {{members}}.",
+        "Only owners with access to all private tables and columns can make members owners.": "Only owners with access to all private tables and columns can make members owners.",
+        "Review": "Review",
+        "They haven't enabled encryption on their account yet.": "They haven't enabled encryption on their account yet.",
+        "{{count}} member(s) enabled encryption and are waiting for you to accept them._one": "{{count}} member enabled encryption and is waiting for you to accept them.",
+        "{{count}} member(s) enabled encryption and are waiting for you to accept them._other": "{{count}} members enabled encryption and are waiting for you to accept them.",
+        "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.": "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption."
     },
     "EncryptionUI": {
         "End-to-end encryption": "End-to-end encryption",
@@ -3707,7 +3719,8 @@
         "Viewers can only view. Editors and owners can change what they have access to. Owners manage members and privacy.": "Viewers can only view. Editors and owners can change what they have access to. Owners manage members and privacy.",
         "Viewing the document as another user": "Viewing the document as another user",
         "You don't have access to it.": "You don't have access to it.",
-        "{{name}} (you)": "{{name}} (you)"
+        "{{name}} (you)": "{{name}} (you)",
+        "Manage users": "Manage users"
     },
     "sortUtil": {
         "This order is based on private columns: saving it would reveal it to all members.": "This order is based on private columns: saving it would reveal it to all members."

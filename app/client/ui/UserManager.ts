@@ -39,6 +39,7 @@ import { menu, menuItem, menuText } from "app/client/ui2018/menus";
 import { confirmModal, cssAnimatedModal, cssModalBody, cssModalButtons, cssModalTitle,
   IModalControl, modal } from "app/client/ui2018/modals";
 import { normalizeEmail } from "app/common/emails";
+import { isEncryptedDoc } from "app/common/encryption/EncryptionTypes";
 import { commonUrls, isOrgInPathOnly } from "app/common/gristUrls";
 import { capitalizeFirstWord, isAffirmative, isLongerThan } from "app/common/gutil";
 import { FullUser } from "app/common/LoginSessionAPI";
@@ -72,6 +73,19 @@ export interface IUserManagerOptions {
   };
   showAnimation?: boolean; // If true, animates opening of the modal. Defaults to false.
   isReadonly?: boolean;    // If true, show a view-only sharing UI. Used for Admin Controls.
+  pendingEncryption?: PendingEncryption;
+}
+
+/**
+ * For end-to-end encrypted documents: members who can't read it yet, because they were added
+ * before enabling encryption on their account.
+ */
+export interface PendingEncryption {
+  // By email, with whether they enabled encryption since, and can be accepted (given the key).
+  getPendingEncryption(): Promise<Map<string, { canAccept: boolean }>>;
+  acceptMember(email: string): Promise<void>;
+  // Before members are made owners: gives them access to all private tables and columns.
+  prepareOwners(emails: string[]): Promise<void>;
 }
 
 // Returns an instance of UserManagerModel given IUserManagerOptions. Makes the async call for the
@@ -103,6 +117,9 @@ export function showUserManagerModal(userApi: UserAPI, options: IUserManagerOpti
       try {
         const isAnythingChanged = model.isAnythingChanged.get();
         if (isAnythingChanged) {
+          const newOwners = Object.entries(model.getDelta().users || {})
+            .filter(([, role]) => role === roles.OWNER).map(([email]) => email);
+          if (newOwners.length > 0) { await options.pendingEncryption?.prepareOwners(newOwners); }
           await model.save(userApi, options.resourceId);
         }
         await options.onSave?.(model.isPersonal);
@@ -190,7 +207,8 @@ function buildUserManagerModal(
           cssBody(
             new UserManager(
               model,
-              pick(options, "linkToCopy", "docPageModel", "appModel", "prompt", "resource", "isReadonly"),
+              pick(options, "linkToCopy", "docPageModel", "appModel", "prompt", "resource", "isReadonly",
+                "pendingEncryption"),
             ).buildDom(),
           ),
         ),
@@ -243,6 +261,7 @@ function buildUserManagerModal(
  */
 export class UserManager extends Disposable {
   private _dom: HTMLDivElement;
+  private _pendingEncryption = Observable.create(this, new Map<string, { canAccept: boolean }>());
 
   constructor(
     private _model: UserManagerModel,
@@ -253,8 +272,10 @@ export class UserManager extends Disposable {
       prompt?: { email: string },
       resource?: Resource,
       isReadonly?: boolean,
+      pendingEncryption?: PendingEncryption,
     }) {
     super();
+    this._loadPendingEncryption();
   }
 
   public buildDom() {
@@ -329,35 +350,37 @@ export class UserManager extends Disposable {
           dom("span", t("Inherit access: ")),
           this._inheritRoleSelector(),
         ),
-        publicMember ? dom("span", { style: `float: right;` },
-          cssSmallPublicMemberIcon("PublicFilled"),
-          dom("span", t("Public access: ")),
-          cssOptionBtn(
-            menu(() => {
-              tooltipControl?.close();
-              return [
-                menuItem(() => publicMember.access.set(roles.VIEWER), t("On"), testId(`um-public-option`)),
-                menuItem(() => publicMember.access.set(null), t("Off"),
+        // Encrypted documents must remain restricted to their members (who hold their key).
+        (publicMember && !isEncryptedDoc(this._options.resource)) ?
+          dom("span", { style: `float: right;` },
+            cssSmallPublicMemberIcon("PublicFilled"),
+            dom("span", t("Public access: ")),
+            cssOptionBtn(
+              menu(() => {
+                tooltipControl?.close();
+                return [
+                  menuItem(() => publicMember.access.set(roles.VIEWER), t("On"), testId(`um-public-option`)),
+                  menuItem(() => publicMember.access.set(null), t("Off"),
                   // Disable null access if anonymous access is inherited.
-                  dom.cls("disabled", use => use(publicMember.inheritedAccess) !== null),
-                  testId(`um-public-option`),
-                ),
-                // If the 'Off' setting is disabled, show an explanation.
-                dom.maybe(use => use(publicMember.inheritedAccess) !== null, () => menuText(
-                  t(`Public access inherited from {{parent}}. To remove, set 'Inherit access' option to 'None'.`,
-                    { parent: getResourceParent(this._model.resourceType) },
-                  ))),
-              ];
+                    dom.cls("disabled", use => use(publicMember.inheritedAccess) !== null),
+                    testId(`um-public-option`),
+                  ),
+                  // If the 'Off' setting is disabled, show an explanation.
+                  dom.maybe(use => use(publicMember.inheritedAccess) !== null, () => menuText(
+                    t(`Public access inherited from {{parent}}. To remove, set 'Inherit access' option to 'None'.`,
+                      { parent: getResourceParent(this._model.resourceType) },
+                    ))),
+                ];
+              }),
+              dom.text(use => use(publicMember.effectiveAccess) ? t("On") : t("Off")),
+              cssCollapseIcon("Collapse"),
+              testId("um-public-access"),
+            ),
+            hoverTooltip((ctl) => {
+              tooltipControl = ctl;
+              return t("Allow anyone with the link to open.");
             }),
-            dom.text(use => use(publicMember.effectiveAccess) ? t("On") : t("Off")),
-            cssCollapseIcon("Collapse"),
-            testId("um-public-access"),
-          ),
-          hoverTooltip((ctl) => {
-            tooltipControl = ctl;
-            return t("Allow anyone with the link to open.");
-          }),
-        ) : null,
+          ) : null,
       ),
     );
   }
@@ -394,6 +417,8 @@ export class UserManager extends Disposable {
               this._buildSelfAnnotationDom(member) :
               this._buildAnnotationDom(member)
             ),
+            dom.maybe(use => use(this._pendingEncryption).get(member.email), pending =>
+              this._buildPendingEncryption(member, pending)),
           ),
           member.isRemoved ? null : this._memberRoleSelector(member.effectiveAccess,
             member.inheritedAccess, this._model.isActiveUser(member)),
@@ -416,6 +441,41 @@ export class UserManager extends Disposable {
           testId("um-member"),
         ),
       ),
+    );
+  }
+
+  private _loadPendingEncryption() {
+    this._options.pendingEncryption?.getPendingEncryption()
+      .then((pending) => { if (!this.isDisposed()) { this._pendingEncryption.set(pending); } })
+      .catch(reportError);
+  }
+
+  // For encrypted documents, a member who can't read it yet: either waiting for them to enable
+  // encryption, or (once they have) a button for owners to accept them.
+  private _buildPendingEncryption(member: IEditableMember, pending: { canAccept: boolean }) {
+    if (!pending.canAccept) {
+      return cssPendingEncryption(icon("Clock"), t("Waiting for encryption"),
+        hoverTooltip(t("Added before they enabled encryption. Once they have, an owner accepts them here.")),
+        testId("um-member-pending-encryption"));
+    }
+    const busy = Observable.create(null, false);
+    return cssPendingEncryption(
+      dom.autoDispose(busy),
+      t("Enabled encryption since being added"),
+      basicButton(dom.text(use => use(busy) ? t("Accepting…") : t("Accept")),
+        dom.boolAttr("disabled", busy),
+        dom.on("click", async () => {
+          busy.set(true);
+          try {
+            await this._options.pendingEncryption!.acceptMember(member.email);
+            this._loadPendingEncryption();
+          } catch (e) {
+            reportError(e as Error);
+          } finally {
+            if (!busy.isDisposed()) { busy.set(false); }
+          }
+        }),
+        testId("um-member-accept-encryption")),
     );
   }
 
@@ -899,6 +959,17 @@ const cssTitle = styled(cssModalTitle, `
       margin: 16px;
     }
   }
+`);
+
+const cssPendingEncryption = styled("div", `
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: ${vars.smallFontSize};
+  color: ${theme.lightText};
+  --icon-color: ${theme.lightText};
+  white-space: nowrap;
 `);
 
 const cssMemberPublicAccess = styled(cssMemberSecondary, `

@@ -1,3 +1,4 @@
+import { reportKeyGrant } from "app/client/encryption/EncryptionUI";
 import { hooks } from "app/client/Hooks";
 import { loadUserManager } from "app/client/lib/imports";
 import { makeT } from "app/client/lib/localization";
@@ -55,10 +56,14 @@ export function buildShareMenuButton(pageModel: DocPageModel): DomContents {
     const isProposable = Boolean(doc.options?.proposedChanges?.acceptProposals);
     const saveCopy = () => handleSaveCopy({ pageModel, doc, modalTitle: t("Save Document") });
     if (isEncryptedDoc(doc)) {
-      // The server can't copy or export encrypted documents.
-      return shareButton(null, () => [
-        menuManageUsers(doc, pageModel, { last: true }),
-      ]);
+      return dom.domComputed(pageModel.gristDoc, (gristDoc) => {
+        // (The encryption session suggests owners to accept waiting members here.)
+        gristDoc?.docComm.encryption?.setReviewMembers(() => { manageUsers(doc, pageModel).catch(reportError); });
+        // The server can't copy or export encrypted documents.
+        return shareButton(null, () => [
+          menuManageUsers(doc, pageModel, { last: true }),
+        ]);
+      });
     } else if (doc.isSnapshot) {
       const backToCurrent = () => urlState().pushUrl({ doc: buildOriginalUrlId(doc.id, true) });
       return shareButton(t("Back to current"), () => [
@@ -389,6 +394,10 @@ async function manageUsers(doc: DocInfo, docPageModel: DocPageModel) {
   const appModel: AppModel = docPageModel.appModel;
   const api = appModel.api;
   const user = appModel.currentValidUser;
+  // For encrypted documents, the members before any change: only members added in the dialog
+  // get keys on save, others only once accepted.
+  const encryptionAtOpen = docPageModel.gristDoc.get()?.docComm.encryption;
+  const membersAtOpen = encryptionAtOpen?.isOwner ? encryptionAtOpen.listMembers().catch(() => null) : null;
   (await loadUserManager()).showUserManagerModal(api, {
     permissionData: api.getDocAccess(doc.id),
     activeUser: user,
@@ -398,10 +407,20 @@ async function manageUsers(doc: DocInfo, docPageModel: DocPageModel) {
     docPageModel,
     appModel: docPageModel.appModel,
     linkToCopy: makeShareDocUrl(doc),
+    pendingEncryption: docPageModel.gristDoc.get()?.docComm.encryption,
     // On save, re-fetch the document info, to toggle the "Public Access" icon if it changed.
     // Skip if personal, since personal cannot affect "Public Access", and the only
     // change possible is to remove the user (which would make refreshCurrentDoc fail)
-    onSave: async personal => !personal && docPageModel.refreshCurrentDoc(doc),
+    onSave: async (personal) => {
+      if (personal) { return; }
+      await docPageModel.refreshCurrentDoc(doc);
+      // For encrypted documents, give keys to newly added members right away (owners only).
+      const encryption = docPageModel.gristDoc.get()?.docComm.encryption;
+      const known = await membersAtOpen;
+      if (encryption?.isOwner && known) {
+        encryption.grantPendingKeys(new Set(known.map(m => m.userId))).then(reportKeyGrant).catch(reportError);
+      }
+    },
     reload: () => api.getDocAccess(doc.id),
   });
 }

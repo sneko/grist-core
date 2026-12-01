@@ -31,6 +31,16 @@ export interface IDocEncryption {
   /** Why the user can't change values of a data column (see ColumnPrivacy.whyCantEditValues()). */
   whyCantEditValues(tableId: string, colId: string): "noAccess" | "usedByFrozen" | null;
   listMembers(): Promise<EncryptionMember[]>;
+  getPendingMembers(): Promise<EncryptionMember[]>;
+  /** Gives the document's keys to members who can't read it yet, except `known` ones (by user id). */
+  grantPendingKeys(known?: Set<number>): Promise<KeyGrantResult>;
+  /** Before members are made owners: gives them the keys of all private tables and columns. */
+  prepareOwners(emails: string[]): Promise<void>;
+  getPendingEncryption(): Promise<Map<string, { canAccept: boolean }>>;
+  acceptMember(email: string): Promise<void>;
+  setReviewMembers(review: () => void): void;
+  /** Opens the sharing dialog (see setReviewMembers()). */
+  reviewMembers(): void;
   makeColumnPrivate(colRef: number, userIds: number[]): Promise<KeyGrantResult>;
   makeColumnPublic(colRef: number): Promise<void>;
   makeTablePrivate(tableRef: number, userIds: number[]): Promise<KeyGrantResult>;

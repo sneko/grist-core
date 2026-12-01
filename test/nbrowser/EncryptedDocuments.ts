@@ -171,7 +171,7 @@ describe("EncryptedDocuments", function() {
     });
   });
 
-  describe("private columns and tables", function() {
+  describe("members and private columns", function() {
     let docId: string;
     const editor = gu.translateUser("user2");
     const other = gu.translateUser("user3");
@@ -196,7 +196,8 @@ describe("EncryptedDocuments", function() {
       const ws = (await ownerApi.getOrgWorkspaces("current"))[0].id;
       docId = await ownerApi.newDoc({ name: "Staff", options: { encryption: { version: 1 } } }, ws);
       cleanup.addAfterAll(() => ownerApi.deleteDoc(docId));
-      await ownerApi.updateDocPermissions(docId, { users: { [editor.email]: "editors", [other.email]: "editors" } });
+      // (The editor is added later, to see them wait for the key.)
+      await ownerApi.updateDocPermissions(docId, { users: { [other.email]: "editors" } });
 
       // The owner sets up the document.
       ownerWindow = await driver.getWindowHandle();
@@ -211,10 +212,6 @@ describe("EncryptedDocuments", function() {
         ]],
         ["BulkAddRecord", "Staff", [null, null], { Name: ["Ana", "Ben"], Salary: [52100, 61300], Bonus: [700, 900] }],
       ]);
-      await giveDocKeyToMembers();
-      editorWindow = await openInNewWindow("user2");
-      await gu.openPage("Staff");
-      await switchTo(ownerWindow);
     });
 
     after(async function() {
@@ -225,6 +222,53 @@ describe("EncryptedDocuments", function() {
         }
       }
       await switchTo(ownerWindow);
+    });
+
+    it("lets owners accept members waiting for the key, from the sharing dialog", async function() {
+      // A member added while the owner has the document open waits for the key.
+      await ownerApi.updateDocPermissions(docId, { users: { [editor.email]: "editors" } });
+      editorWindow = await openInNewWindow("user2", { wait: false });
+      await driver.findContentWait(".test-modal-dialog", /Waiting for access/, ENGINE_LOAD_MS);
+      // Meanwhile, the page says the document is being opened.
+      assert.match(await driver.find(".test-encrypted-doc-loader").getText(), /Opening the encrypted document/);
+
+      // Saving the sharing dialog for something else doesn't give them keys: only accepting them
+      // does (the owner may want to check who they are first).
+      await switchTo(ownerWindow);
+      // (The last sign-in in this browser was a member's: back to the owner's.)
+      const ownerSession = await gu.session().user("user1").teamSite.addLogin();
+      await ownerSession.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      for (const role of [/Viewer/, /Editor/]) {
+        await openSharingDialog();
+        await driver.findContentWait(".test-um-member", other.email, 5000)
+          .find(".test-um-member-role").click();
+        await driver.findContentWait(".test-um-role-option", role, 1000).click();
+        await driver.find(".test-um-confirm").click();
+        await gu.waitForServer();
+      }
+      await openSharingDialog();
+      for (const member of [editor, other]) {
+        assert.isTrue(await driver.findContentWait(".test-um-member", member.email, 5000)
+          .find(".test-um-member-accept-encryption").isPresent());
+      }
+      await driver.find(".test-um-cancel").click();
+      await switchTo(editorWindow);
+      assert.isTrue(await driver.find(".test-encrypted-doc-loader").isPresent());
+
+      // The owner accepts them in the sharing dialog (they enabled encryption), along with
+      // members added before.
+      await switchTo(ownerWindow);
+      await openSharingDialog();
+      await acceptAllInSharingDialog();
+
+      // The member's document opens.
+      await switchTo(editorWindow);
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      assert.isFalse(await driver.find(".test-encrypted-doc-loader").isPresent());
+      await gu.openPage("Staff");
+      assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Name", "Salary", "Total"], rowNums: [1, 2] }),
+        ["Ana", "52100", "52800", "Ben", "61300", "62200"]);
     });
 
     it("lets the owner make a column private to some members", async function() {
@@ -463,6 +507,11 @@ describe("EncryptedDocuments", function() {
         assert.deepEqual((await driver.findAll(".test-acl-encrypted-member", e => e.getText())).sort(),
           ["Chimpy (you)", "Chimpy (you)", "Support", "Support", editor.name].sort());
       }, 5000);
+      // Members are managed from the sharing dialog, which the page opens.
+      await driver.find(".test-acl-encrypted-manage-users").click();
+      await driver.findWait(".test-um-members", 5000);
+      await driver.find(".test-um-cancel").click();
+      await gu.waitToPass(async () => assert.isFalse(await driver.find(".test-um-members").isPresent()), 5000);
       await driver.find(".test-acl-encrypted-open").click();
       await driver.findWait(".test-table-private", 5000);
       await driver.find(".test-raw-data-close-button").click();
@@ -535,17 +584,75 @@ describe("EncryptedDocuments", function() {
           ["🔒", "🔒", "🔒"]);
       }, 10000);
     });
+
+    it("gives owners access to all private tables and columns", async function() {
+      // The editor can't read Salary, until made an owner: owners have access to everything.
+      await switchTo(editorWindow);
+      await gu.openPage("Staff");
+      assert.deepEqual(await gu.getVisibleGridCells({ section: "STAFF", cols: ["Salary"], rowNums: [1] }), ["🔒"]);
+      // Not without getting access first: the server refuses it (e.g. through the API).
+      await assert.isRejected(ownerApi.updateDocPermissions(docId, { users: { [editor.email]: "owners" } }),
+        /make members owners from its sharing dialog/);
+      // The sharing dialog gives them access, then makes them owner.
+      await switchTo(ownerWindow);
+      // (The last sign-in in this browser was a member's: back to the owner's.)
+      const ownerSession = await gu.session().user("user1").teamSite.addLogin();
+      await ownerSession.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await driver.find(".test-tb-share").click();
+      await driver.findContentWait(".test-tb-share-option", /Manage users/, 2000).click();
+      await driver.findContentWait(".test-um-member", editor.email, 5000).find(".test-um-member-role").click();
+      await driver.findContentWait(".test-um-role-option", /Owner/, 2000).click();
+      await driver.find(".test-um-confirm").click();
+      await gu.waitToPass(async () => assert.isFalse(await driver.find(".test-um-members").isPresent()), 10000);
+      assert.equal((await ownerApi.getDocAccess(docId)).users.find(u => u.email === editor.email)?.access, "owners");
+      await switchTo(editorWindow);
+      await gu.waitToPass(async () => {
+        assert.match((await gu.getToasts()).join("\n"), /given access to more of this document/);
+      }, 20000);
+      const session = await gu.session().user("user2").teamSite.addLogin();
+      await session.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await gu.openPage("Staff");
+      await gu.waitToPass(async () => {
+        assert.notEqual((await gu.getVisibleGridCells({ section: "STAFF", cols: ["Salary"], rowNums: [1] }))[0], "🔒");
+      }, 10000);
+      await gu.checkForErrors();
+
+      // Owners aren't chosen among those who have access: they always do.
+      await switchTo(ownerWindow);
+      await gu.openPage("Staff");
+      await gu.getCell({ section: "STAFF", col: "Salary", rowNum: 1 }).click();
+      await gu.openColumnPanel();
+      await gu.waitToPass(async () => {
+        assert.include(await driver.findAll(".test-column-audience-member", e => e.getText()), editor.name);
+      }, 10000);
+      await driver.find(".test-column-change-audience").click();
+      await driver.findWait(".test-modal-dialog", 2000);
+      await gu.waitToPass(async () => {
+        assert.notInclude(await driver.find(".test-modal-dialog").getText(), "Loading");
+      }, 5000);
+      assert.notInclude(await driver.findAll(".test-audience-member", e => e.getText()),
+        `${editor.name} (${editor.email})`);
+      await driver.find(".test-modal-cancel").click();
+    });
   });
 });
 
-// Gives the document's key to its other members, from the owner's browser.
-async function giveDocKeyToMembers() {
-  const result = await driver.executeAsyncScript(`
-    const done = arguments[arguments.length - 1];
-    const session = window.gristDocPageModel.gristDoc.get().docComm.encryption;
-    session.listMembers()
-      .then(members => session.shareScope("doc", members.filter(m => m.userId !== session.userId)))
-      .then(r => done({ notReady: r.notReady.length })).catch(e => done({ error: String(e) }));
-  `) as any;
-  assert.deepEqual(result, { notReady: 0 });
+async function openSharingDialog() {
+  await driver.find(".test-tb-share").click();
+  await driver.findContentWait(".test-tb-share-option", /Manage users/, 2000).click();
+  await driver.findWait(".test-um-member", 5000);
+}
+
+async function acceptAllInSharingDialog() {
+  await driver.findWait(".test-um-member-accept-encryption", 5000);
+  while (await driver.find(".test-um-member-accept-encryption").isPresent()) {
+    const count = (await driver.findAll(".test-um-member-accept-encryption")).length;
+    await driver.find(".test-um-member-accept-encryption").click();
+    await gu.waitToPass(async () => {
+      assert.lengthOf(await driver.findAll(".test-um-member-accept-encryption"), count - 1);
+    }, 10000);
+  }
+  await driver.find(".test-um-cancel").click();
 }

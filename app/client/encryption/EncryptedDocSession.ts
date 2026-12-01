@@ -200,6 +200,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   // Emitted when keys or members change, or which columns are private.
   public readonly keysChanged = this.autoDispose(new Emitter());
 
+  private _reviewMembers?: () => void;
   private _localDoc: LocalActiveDoc;
   // Changes from others are held back until the document is shown (see resume()).
   private _paused = true;
@@ -266,6 +267,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this._timer = setInterval(() => this._track(this._localDoc.updateCurrentTime()),
         UPDATE_CURRENT_TIME_MS / 6 + Math.random() * 60 * 1000);
     }
+    this._offerPendingKeys().catch(e => console.warn("Encryption: could not check members' keys", e));
   }
 
   /** Serves the ActiveDocAPI method `name` for this document. */
@@ -305,6 +307,12 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return this._relay.listMembers();
   }
 
+  /** Members with access to the document who don't yet hold its key. */
+  public async getPendingMembers(): Promise<EncryptionMember[]> {
+    const docKeyId = this._keyring.currentKeyId(DOC_SCOPE);
+    return (await this.listMembers()).filter(m => !m.keyIds.includes(docKeyId));
+  }
+
   /**
    * Gives the keys of a scope (all of them, so that older content stays readable) to members
    * who set up their own encryption keys. Only owners can. Returns who got them, and who couldn't.
@@ -331,6 +339,73 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this.keysChanged.emit();
     }
     return { granted: [...granted], notReady: [...notReady, ...ready.filter(m => !granted.has(m))] };
+  }
+
+  /**
+   * For the sharing dialog: members who can't read the document yet, by email, with whether they
+   * enabled encryption since (so an owner can accept them, see acceptMember()).
+   */
+  public async getPendingEncryption(): Promise<Map<string, { canAccept: boolean }>> {
+    const { ready, notReady } = await this._splitByReadiness(await this.getPendingMembers());
+    return new Map([
+      ...notReady.map(m => [m.email, { canAccept: false }] as const),
+      ...ready.map(m => [m.email, { canAccept: this.isOwner }] as const),
+    ]);
+  }
+
+  /** How to open the sharing dialog, where owners accept members (set by the share menu). */
+  public setReviewMembers(review: () => void) { this._reviewMembers = review; }
+  public reviewMembers() { this._reviewMembers?.(); }
+
+  /** Gives the document's keys to a member waiting for them (see getPendingEncryption()). */
+  public async acceptMember(email: string): Promise<void> {
+    const member = (await this.getPendingMembers()).find(m => m.email === email);
+    if (!member) { return; }
+    const { granted } = await this.shareScope(DOC_SCOPE, [member]);
+    if (granted.length === 0) { throw new Error(t("They haven't enabled encryption on their account yet.")); }
+  }
+
+  /**
+   * Gives the document's keys to members who have access to it but can't read it yet, except
+   * those in `known` (by user id): members waiting for an owner to accept them get keys only once
+   * accepted (see acceptMember()), not when the sharing dialog is saved for other reasons.
+   */
+  public async grantPendingKeys(known = new Set<number>()): Promise<KeyGrantResult> {
+    return this.shareScope(DOC_SCOPE, (await this.getPendingMembers()).filter(m => !known.has(m.userId)));
+  }
+
+  /**
+   * Owners have access to all private tables and columns: before members are made owners (from
+   * the sharing dialog), gives them the keys of all of them. The server refuses to make members
+   * owners of a document with private ones until they hold these keys. Only owners holding all of
+   * them can, and only for members who hold the document's key (accepted ones).
+   */
+  public async prepareOwners(emails: string[]): Promise<void> {
+    const scopes = this.privacy.allScopes();
+    if (scopes.length === 0) { return; }
+    if (!scopes.every(scope => this._keyring.canUseScope(scope))) {
+      throw new Error(t("Only owners with access to all private tables and columns can make members owners."));
+    }
+    const docKeyId = this._keyring.currentKeyId(DOC_SCOPE);
+    const members = await this.listMembers();
+    const owners: EncryptionMember[] = [];
+    for (const email of emails) {
+      const member = members.find(m => m.email === email);
+      if (!member?.keyIds.includes(docKeyId)) {
+        throw new Error(t(`{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.`, { email }));
+      }
+      owners.push(member);
+    }
+    for (const scope of scopes) {
+      const keyId = this._keyring.currentKeyId(scope);
+      const missing = owners.filter(m => !m.keyIds.includes(keyId));
+      if (missing.length === 0) { continue; }
+      const { notReady } = await this.shareScope(scope, missing);
+      if (notReady.length > 0) {
+        throw new Error(t("Could not give access to private tables and columns to {{members}}.",
+          { members: notReady.map(m => m.email).join(", ") }));
+      }
+    }
   }
 
   /**
@@ -548,6 +623,25 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this._lastPrivacy = privacy;
       this.keysChanged.emit();
     }
+  }
+
+  // When an owner opens the document: let them know of members who enabled encryption since being
+  // added, and wait for the owner to accept them in the sharing dialog. Accepting is explicit, so
+  // the owner can check a member's key (e.g. with them) before giving them access.
+  private async _offerPendingKeys() {
+    if (!this.isOwner) { return; }
+    const { ready } = await this._splitByReadiness(await this.getPendingMembers());
+    if (ready.length === 0 || this.isDisposed()) { return; }
+    reportMessage(t("{{count}} member(s) enabled encryption and are waiting for you to accept them.",
+      { count: ready.length }), {
+      key: "encryption-pending-keys",
+      level: "info",
+      // (How to open the sharing dialog is known by the time this is clicked.)
+      actions: [{
+        label: t("Review"),
+        action: () => this._reviewMembers?.(),
+      }],
+    });
   }
 }
 

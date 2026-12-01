@@ -549,6 +549,40 @@ describe("encryption/EncryptionRelay", function() {
       });
     });
 
+    it("makes members owners only once they hold the keys of all private columns", async function() {
+      const lacksKeys = /make members owners from its sharing dialog/;
+      const privDocId = await owner.newDoc({ name: "private", options: { encryption: { version: 1 } } }, wsId);
+      try {
+        const alice = await connect("chimpy@getgrist.com");
+        await call(alice, "openEncryptedDoc", privDocId);
+        await call(alice, "createEncryptionKey", privDocId, { scope: DOC_SCOPE, keyId: "doc~priv", baseActionNum: 0,
+          wraps: [wrap(ids["chimpy@getgrist.com"]), wrap(ids["charon@getgrist.com"])] });
+        await call(alice, "saveEncryptedSnapshot", privDocId, 0, "doc~priv", b64("state0"));
+        // Without private columns, any member can be made owner.
+        await owner.updateDocPermissions(privDocId, { users: { "kiwi@getgrist.com": "owners" } });
+        await owner.updateDocPermissions(privDocId, { users: { "kiwi@getgrist.com": null } });
+
+        const scope = "column:priv1";
+        assert.deepInclude(await call(alice, "createEncryptionKey", privDocId, { scope, keyId: `${scope}~1`,
+          baseActionNum: 0, wraps: [wrap(ids["chimpy@getgrist.com"])], colRef: 7 }), { accepted: true, actionNum: 1 });
+        await assert.isRejected(owner.updateDocPermissions(privDocId, { users: { "charon@getgrist.com": "owners" } }),
+          lacksKeys);
+        // Nothing changed.
+        const access = await owner.getDocAccess(privDocId);
+        assert.notEqual(access.users.find(u => u.email === "charon@getgrist.com")?.access, "owners");
+        // Once given the column's key (as the sharing dialog does first), they can be.
+        await call(alice, "shareEncryptionKeys", privDocId, [wrap(ids["charon@getgrist.com"], `${scope}~1`)]);
+        await owner.updateDocPermissions(privDocId, { users: { "charon@getgrist.com": "owners" } });
+        await owner.updateDocPermissions(privDocId, { users: { "charon@getgrist.com": null } });
+
+        // Columns made public again don't count.
+        assert.deepInclude(await call(alice, "releaseEncryptionScope", privDocId, scope, 1), { accepted: true });
+        await owner.updateDocPermissions(privDocId, { users: { "kiwi@getgrist.com": "owners" } });
+      } finally {
+        await owner.deleteDoc(privDocId);
+      }
+    });
+
     it("stops forwarding changes to members who lost access", async function() {
       const alice = await connect("chimpy@getgrist.com");
       const kiwi = await connect("kiwi@getgrist.com");
