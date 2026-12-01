@@ -3,6 +3,7 @@
  * EncryptedDocSession, and exposed as DocComm.encryption). Kept apart so that UI code can use it
  * without loading the encryption code, which only encrypted documents load.
  */
+import { CellValue } from "app/common/DocActions";
 import { EncryptedSnapshotInfo, EncryptionMember } from "app/common/encryption/EncryptionTypes";
 
 import { Emitter } from "grainjs";
@@ -51,6 +52,10 @@ export interface IDocEncryption {
   getScopeAudience(scope: string): Promise<EncryptionMember[]>;
   setScopeAudience(scope: string, userIds: number[]): Promise<KeyGrantResult>;
 
+  /** Imports files as new tables, parsing them in the browser. Returns the new tables' ids. */
+  importFiles(files: File[]): Promise<string[]>;
+  /** Imports a Google Drive file (downloaded by the browser, given the user's authorization code). */
+  importFromGoogleDrive(url: string, code: string): Promise<string[]>;
   /** The versions the document can be restored to, newest first. */
   listSnapshots(): Promise<(EncryptedSnapshotInfo & { userName: string })[]>;
   /** Restores a version of the document (by an owner who can read all of it). Reloads the page. */
@@ -60,4 +65,6 @@ export interface IDocEncryption {
   /** Copies the document into a new encrypted document. */
   copyTo(newDocId: string, options: { asTemplate: boolean },
     onProgress: (fraction: number, step: string) => void): Promise<{ waitingMembers: string[] }>;
+  /** Builds an Excel workbook in the browser: one sheet per [name, header, rows]. */
+  exportXlsx(sheets: [string, string[], CellValue[][]][]): Promise<Uint8Array>;
 }

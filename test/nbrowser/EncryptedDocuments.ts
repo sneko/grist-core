@@ -1,7 +1,7 @@
 /**
  * Encrypted documents, in the browser: creation, editing, private columns and tables, attachments,
- * and the guarantee that the server only ever stores ciphertext. Uses the mock provider (hardcoded
- * key) in place of a real key provider.
+ * imports and exports, and the guarantee that the server only ever stores ciphertext. Uses the mock
+ * provider (hardcoded key) in place of a real key provider.
  */
 import { decryptBundle, decryptSnapshot } from "app/common/encryption/EncryptedPayloads";
 import { MockKeyVault } from "app/common/encryption/EncryptionCrypto";
@@ -167,6 +167,21 @@ describe("EncryptedDocuments", function() {
       assert.notInclude(await allStoredText(docId), "report.txt");
     });
 
+    it("imports files, parsing them in the browser", async function() {
+      await gu.fileDialogUpload("uploads/UploadedData1.csv", async () => {
+        await gu.openDocAddNewMenu();
+        await driver.findWait(".test-dp-import-encrypted", 1000).click();
+      });
+      await gu.waitForServer();
+      await driver.findContentWait(".test-treeview-itemHeader", /UploadedData1/, 10000).click();
+      await gu.waitForServer();
+      assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Name", "Title"], rowNums: [1, 2] }),
+        ["Lily", "director", "Kathy", "student"]);
+      // The server only got it encrypted.
+      assert.notInclude(await allStoredText(docId), "Lily");
+      assert.include(await readableWithDocKeys(docId), "Lily");
+    });
+
     it("never sends its data to the server through the REST API", async function() {
       const result = await driver.executeAsyncScript<string[]>(`
         const done = arguments[arguments.length - 1];
@@ -178,18 +193,37 @@ describe("EncryptedDocuments", function() {
       for (const outcome of result) { assert.match(outcome, /end-to-end encrypted/); }
     });
 
+    it("exports widgets from the browser, including to Excel", async function() {
+      const bytes = await driver.executeAsyncScript(`
+        const done = arguments[arguments.length - 1];
+        window.gristDocPageModel.gristDoc.get().docComm.encryption
+          .exportXlsx([["Table1", ["A"], [["Confidential"], [42]]]])
+          .then(data => done(Array.from(data.slice(0, 2))))
+          .catch(e => done(String(e)));
+      `);
+      // An .xlsx file is a zip file.
+      assert.deepEqual(bytes, [0x50, 0x4b]);
+      await driver.find(".test-tb-share").click();
+      await driver.findContentWait(".test-tb-share-option", /Export as/, 2000).click();
+      assert.isTrue(await driver.findContentWait(".test-tb-share-option", /Microsoft Excel \(\.xlsx\)/, 2000)
+        .isDisplayed());
+      await gu.sendKeys(Key.ESCAPE, Key.ESCAPE);
+      await driver.wait(async () => !(await driver.find(".grist-floating-menu").isPresent()), 2000);
+    });
+
     it("hides what the server can't do for encrypted documents", async function() {
       // No automations (they would need the server to read the data). Access rules only explain
       // how access works (see "explains access on the Access Rules page").
       assert.isFalse(await driver.find(".test-tools-automations").isPresent());
       assert.isFalse(await driver.find(".test-tools-access-rules-trigger").isPresent());
-      // Sharing: no server-side copies nor downloads, but copies made by the browser.
+      // Sharing: no server-side copies nor downloads, but copies and exports made by the browser.
       await driver.find(".test-tb-share").click();
       const menu = await driver.findWait(".grist-floating-menu", 2000).getText();
-      for (const option of ["Work on a copy", "Download document", "Export as..."]) {
+      for (const option of ["Work on a copy", "Download document"]) {
         assert.notInclude(menu, option);
       }
       assert.include(menu, "Duplicate document");
+      assert.include(menu, "Export as...");
       await driver.sendKeys(Key.ESCAPE);
       // Public access can't be turned on.
       await assert.isRejected(ownerApi.updateDocPermissions(docId, { users: { "everyone@getgrist.com": "viewers" } }),

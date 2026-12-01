@@ -102,6 +102,11 @@ These are done by an owner's browser (the server can't read the documents), lock
 - **Restoring an earlier version** (Document history › Snapshots), by an owner who can read all of it: the server keeps the 5 latest snapshots; the owner's browser decrypts the one to restore, encrypts it again with the current keys and private columns, and the server records it as a "restore" entry of the history, with it as its snapshot. Browsers that have the document open reload it.
 - **Duplicating** (Share › Duplicate document), by a member who can read all of it: a new encrypted document gets the content (or only the structure) under keys of its own, set up in one step with its first snapshot (`initializeEncryptedDoc`). Private columns stay private. As for regular copies, the copy's members are those of its workspace: they get the keys they held in the original (if they enabled encryption).
 
+## In the browser instead of the server
+
+- **Imports** of files are parsed in the browser, with the engine's parsers. From Google Drive (when Google is configured), the server only turns the user's authorization into an access token, with which the browser downloads the file: the server never gets it.
+- **Exports** (CSV, TSV, XLSX) are made in the browser.
+
 ## What members without a column key can do
 
 Edits are checked before they're sent (`ColumnPrivacy.checkChange`): a member can't edit a private column they can't read, nor a value, a column or a table that a private formula uses (it would need recomputing by someone who can read it), nor private settings (e.g. remove a page with a saved filter of a private column: undoing it would need the filter). They get a message saying it must be changed by a member with access. Members who can read a column can set values shown locked (whose sealed value didn't check out) again.
@@ -115,7 +120,8 @@ Formulas they can't compute are "frozen" in their engine, and keep the values co
 Anything needing the server to read the data is hidden or refused (the client's REST API object refuses, for these documents, any call sending or fetching their data, whatever the code path):
 
 - REST API data access, webhooks, triggers and automations, the AI assistant, access rules with conditions, public sharing, and forks. The "Access Rules" page explains instead how access works in an encrypted document (keys for reading, roles for changing), lists private tables and columns with the members who can read them (leading to their settings), and the kinds of rules that aren't available (owners are pointed to removing encryption to use them);
-- server-side downloads, exports and imports;
+- server-side downloads and exports (`.grist`): CSV, TSV and XLSX exports of widgets are made in the browser (XLSX with the data engine's own library);
+- imports through the server: files are imported in the browser instead (CSV, TSV, XLSX, JSON), with the engine's own parsers, including from Google Drive. Other import plugins aren't available.
 - forms;
 - external attachment storage, and the data engine settings;
 - custom widgets other than those Grist serves itself and those allowed by `GRIST_ENCRYPTION_ALLOWED_WIDGETS` (they see the content);
@@ -136,6 +142,7 @@ What works differently:
 - A member without a column's key can't make a snapshot right after the column became private (values are then only known in clear): members holding the key make it.
 - A member without a column's key making a snapshot passes on the sealed values they received: a modified client could pass on older ones instead (members holding the key would see older values, rather than locked ones). Members holding the key can set them again; the history and older snapshots on the server are what to recover from.
 - The server is trusted to say who the members are: a server adding an account of its own as a member would get keys given to it. It can't change which keys exist, nor which columns are private (see "What members record"). It could serve an older snapshot (with older records), as any storage could.
+- Importing from Google Drive relies on the server too: it makes the access token the browser downloads the file with, so it could read the file with it.
 - Converting a document is atomic thanks to its file being replaced once the home database is updated: if the doc worker loses its disk between the two, the document can't be opened (the window is a few milliseconds).
 - Converting a document deletes its earlier versions in the storage; copies of it made earlier (e.g. downloads, or backups outside of Grist) aren't.
 - Volatile formulas (`NOW()`, `TODAY()`...) aren't refreshed when a document is opened, only when something they depend on changes.
@@ -145,7 +152,7 @@ What works differently:
 - `sandbox/grist/test_direct_sandbox.py`: the engine bridge, the formula lockdown and the scope monitor.
 - `test/server/lib/encryption/PyodideEngine.ts`: the engine in Pyodide.
 - `test/common/EncryptionKeys.ts`: the keys, the mock provider, and what gets encrypted.
-- `test/server/lib/encryption/LocalActiveDoc.ts`: collaboration (including the ordering of concurrent changes, changes arriving out of order, lost answers), key replacement while members edit, private columns and tables and what reveals them (summaries, filters, comments, choices, attachments), making columns public again, attachments, snapshots by members without keys, changes from modified clients, snapshots saved with key changes, restoring and exporting, against an in-memory relay.
+- `test/server/lib/encryption/LocalActiveDoc.ts`: collaboration (including the ordering of concurrent changes, changes arriving out of order, lost answers), key replacement while members edit, private columns and tables and what reveals them (summaries, filters, comments, choices, attachments), making columns public again, attachments, imports, snapshots by members without keys, changes from modified clients, snapshots saved with key changes, restoring and exporting, against an in-memory relay.
 - `test/server/lib/encryption/EncryptionRelay.ts`: the server side, its configuration, access checks, storage, transfers by parts, size limits, key changes with their snapshot (and undoing them if they didn't make it to the history), restoring, locks, and converting documents to and from encryption (including interrupted conversions).
 - `test/client/encryption/widgetPolicy.ts`: which custom widgets encrypted documents may use.
-- `test/nbrowser/EncryptedDocuments.ts`: end to end in the browser (with the `mock` provider), including private columns and tables, attachments, converting, restoring and duplicating documents.
+- `test/nbrowser/EncryptedDocuments.ts`: end to end in the browser (with the `mock` provider), including private columns and tables, attachments, imports and exports, converting, restoring and duplicating documents.

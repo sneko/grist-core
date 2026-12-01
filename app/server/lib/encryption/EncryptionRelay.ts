@@ -44,6 +44,7 @@ import {
 } from "app/server/lib/encryption/EncryptedDocStorage";
 import { encryptionUserIdFor, getMaxEncryptedDocSize } from "app/server/lib/encryption/encryptionConfig";
 import { EncryptionStore } from "app/server/lib/encryption/EncryptionStore";
+import { getGoogleAuth } from "app/server/lib/GoogleAuth";
 import { IDocNotificationManager } from "app/server/lib/IDocNotificationManager";
 import { IDocStorageManager } from "app/server/lib/IDocStorageManager";
 import log from "app/server/lib/log";
@@ -136,6 +137,8 @@ export class EncryptionRelay {
       unlockEncryptedDoc: (client: Client, docId: string) => this.unlockDoc(client, docId),
       getDocLock: (client: Client, docId: string) => this.getLock(client, docId),
       getEncryptionIdentity: (client: Client) => this.getIdentity(client),
+      getGoogleDriveToken: (client: Client, docId: string, code: string) =>
+        this.getGoogleDriveToken(client, docId, code),
       renewDocLock: (client: Client, docId: string) => this.renewLock(client, docId),
       beginEncryptedUpload: (client: Client, docId: string) => this.beginUpload(client, docId),
       appendEncryptedUpload: (client: Client, docId: string, uploadId: string, seq: number, chunk: Base64) =>
@@ -739,6 +742,24 @@ export class EncryptionRelay {
   /** Closes the document's file (e.g. before replacing it). */
   public async closeStorage(docId: string) {
     await this._storage.closeDoc(docId);
+  }
+
+  /**
+   * For importing a file from Google Drive into an encrypted document: turns the authorization
+   * code the user got from Google (see app/client/ui/googleAuth.ts) into an access token, with
+   * which their browser downloads the file. The server doesn't download it: it mustn't see the
+   * document's content.
+   */
+  public async getGoogleDriveToken(client: Client, docId: string, code: string): Promise<{ accessToken: string }> {
+    await this._authorize(client, docId, "editors");
+    this._requireUserId(client);
+    if (typeof code !== "string" || !code || code.length > 2048) { throw new ApiError("Invalid code", 400); }
+    if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
+      throw new ApiError("Google Drive is not configured on this server", 400);
+    }
+    const { tokens } = await getGoogleAuth().getToken(code);
+    if (!tokens.access_token) { throw new ApiError("Google did not grant access", 403); }
+    return { accessToken: tokens.access_token };
   }
 
   /** Keeps a lock held by the client (locks expire otherwise, see Deps.lockExpiryMs). */

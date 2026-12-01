@@ -19,6 +19,7 @@ import {
 } from "app/common/encryption/EncryptionTypes";
 import { fromKeyRecord, Keyring, MissingKeyError } from "app/common/encryption/Keyring";
 import { InvalidChange, LocalActiveDoc, LocalDocUserAction } from "app/common/encryption/LocalActiveDoc";
+import { addParsedTables, parseFileLocally } from "app/common/encryption/LocalImport";
 import { User } from "app/common/User";
 import { createNodePyodideEngine } from "app/server/lib/encryption/NodePyodideEngine";
 import { MemoryMember, MemoryRelay, RelayClient } from "test/server/lib/encryption/MemoryRelay";
@@ -301,6 +302,24 @@ describe("encryption/LocalActiveDoc", function() {
       assert.equal(relay.head, head);
       await a.doc.updateCurrentTime();
       assert.equal(relay.head, head);
+    });
+
+    it("imports files, parsed in the browser", async function() {
+      const engine = await createNodePyodideEngine();
+      const csv = new TextEncoder().encode("Name,Joined,Score\nZoé,2024-03-01,12\nMarc,2023-11-20,9\n");
+      const parsed = await parseFileLocally(engine, "Members list.csv", csv);
+      const tableIds = await addParsedTables(parsed, "Members list.csv", a.doc.docData,
+        actions => a.doc.applyUserActions(actions));
+      assert.deepEqual(tableIds, ["Members_list"]);
+      await b.doc.sync();
+      const table = await tableValues(b, "Members_list");
+      assert.deepEqual(table[3].Name, ["Zoé", "Marc"]);
+      // (Numbers as the document's locale, French here, writes them.)
+      assert.deepEqual(table[3].Score, [12, 9]);
+      assert.isNumber(table[3].Joined[0]);
+      const cols = await tableValues(b, "_grist_Tables_column");
+      assert.equal(cols[3].type[cols[3].colId.indexOf("Score")], "Numeric");
+      assert.notInclude(allPayloads(relay), "Zoé");
     });
 
     it("reports engine errors without breaking the document", async function() {

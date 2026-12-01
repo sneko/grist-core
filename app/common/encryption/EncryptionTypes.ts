@@ -281,6 +281,9 @@ export interface EncryptedKeysMessage {
   docId: string;
 }
 
+/** Files that can be imported into encrypted documents (parsed in the browser, see LocalImport.ts). */
+export const LOCAL_IMPORT_EXTENSIONS = [".csv", ".tsv", ".txt", ".dsv", ".xlsx", ".xlsm", ".json"];
+
 /** Generates a random identifier for a new key. */
 export function makeKeyId(scope: string): string {
   const random = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");

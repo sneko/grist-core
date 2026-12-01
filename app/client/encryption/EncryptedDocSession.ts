@@ -17,6 +17,7 @@
  */
 import { Comm } from "app/client/components/Comm";
 import { copyDocument, decryptDocument, ProgressCallback } from "app/client/encryption/DocConversion";
+import { downloadFromDrive, driveFileIdFromUrl } from "app/client/encryption/driveImport";
 import { getKeyVault } from "app/client/encryption/keyVaults";
 import { isLockedHere, lockingHere, showLockOverlay } from "app/client/encryption/lockOverlay";
 import { IDocEncryption, KeyGrantResult } from "app/client/encryption/types";
@@ -28,6 +29,7 @@ import { bigBasicButton, bigPrimaryButton } from "app/client/ui2018/buttons";
 import { cssModalBody, cssModalButtons, cssModalTitle, modal } from "app/client/ui2018/modals";
 import { ActiveDocAPI } from "app/common/ActiveDocAPI";
 import { CommEncryptedDocAction, CommEncryptedDocKeys, CommEncryptedDocLock } from "app/common/CommTypes";
+import { CellValue } from "app/common/DocActions";
 import { OpenLocalDocResult } from "app/common/DocListAPI";
 import { decryptFile, encryptFile, makeFileIdent, parseFileIdent } from "app/common/encryption/EncryptedAttachments";
 import { base64ToBytes, bytesToBase64, IKeyVault, KeyRecipient } from "app/common/encryption/EncryptionCrypto";
@@ -40,6 +42,7 @@ import { Keyring } from "app/common/encryption/Keyring";
 import {
   DocRestoredError, IEncryptionRelay, InvalidChange, LocalActiveDoc, LocalDocUserAction, NeedsReloadError,
 } from "app/common/encryption/LocalActiveDoc";
+import { addParsedTables, parseFileLocally } from "app/common/encryption/LocalImport";
 import { EncryptionClientConfig } from "app/common/gristUrls";
 import { pickDocLocale } from "app/common/Locales";
 import { User } from "app/common/User";
@@ -564,6 +567,31 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return result.retValues[0];
   }
 
+  /** Imports files as new tables, parsing them in the browser (the server mustn't see them). */
+  public async importFiles(files: File[]): Promise<string[]> {
+    const tableIds: string[] = [];
+    for (const file of files) {
+      const parsed = await parseFileLocally(this._engine, file.name, new Uint8Array(await file.arrayBuffer()));
+      tableIds.push(...await addParsedTables(parsed, file.name, this._localDoc.docData,
+        (actions, options) => this._localDoc.applyUserActions(actions, options)));
+    }
+    return tableIds;
+  }
+
+  /**
+   * Imports a file from Google Drive (given its URL, and the authorization code the user got from
+   * Google), downloading and parsing it in the browser. Returns the new tables' ids.
+   */
+  public async importFromGoogleDrive(url: string, code: string): Promise<string[]> {
+    const fileId = driveFileIdFromUrl(url);
+    if (!fileId) { throw new Error(t("This is not a link to a Google Drive file")); }
+    const { accessToken } = await this._relay.call("getGoogleDriveToken", code);
+    const { name, data } = await downloadFromDrive(fileId, accessToken);
+    const parsed = await parseFileLocally(this._engine, name, data);
+    return addParsedTables(parsed, name, this._localDoc.docData,
+      (actions, options) => this._localDoc.applyUserActions(actions, options));
+  }
+
   /** Returns a (local, blob) URL to the decrypted content of an attachment. */
   public getAttachmentUrl(attId: number): Promise<string> {
     let url = this._attachmentUrls.get(attId);
@@ -635,6 +663,11 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return copyDocument(this._comm, newDocId, {
       relay: this._relay, localDoc: this._localDoc, keyring: this._keyring, userId, vaultIdFor: vaultIdOf,
     }, options, onProgress);
+  }
+
+  /** Builds an Excel workbook in the browser (with the data engine's own library). */
+  public async exportXlsx(sheets: [string, string[], CellValue[][]][]): Promise<Uint8Array> {
+    return base64ToBytes(await this._engine.call("export_xlsx", sheets));
   }
 
   // Makes a column or table private (see tableTarget()) to the given members, and owners

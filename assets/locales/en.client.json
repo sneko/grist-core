@@ -441,7 +441,12 @@
         "Please reload the document and if the error persist, contact the document owners to attempt a document recovery. [{{error}}]": "Please reload the document and if the error persist, contact the document owners to attempt a document recovery. [{{error}}]",
         "Import from {{importSource}}": "Import from {{importSource}}",
         "Import from...": "Import from...",
-        "End-to-end encrypted documents are not enabled on this server": "End-to-end encrypted documents are not enabled on this server"
+        "End-to-end encrypted documents are not enabled on this server": "End-to-end encrypted documents are not enabled on this server",
+        "Cancel": "Cancel",
+        "Import": "Import",
+        "Import from Google Drive": "Import from Google Drive",
+        "Import from file": "Import from file",
+        "Paste the link to a Google Drive file (e.g. a Google Sheet). It's downloaded by your browser, and stays encrypted.": "Paste the link to a Google Drive file (e.g. a Google Sheet). It's downloaded by your browser, and stays encrypted."
     },
     "DocTour": {
         "Cannot construct a document tour from the data in this document. Ensure there is a table named GristDocTour with columns Title, Body, Placement, and Location.": "Cannot construct a document tour from the data in this document. Ensure there is a table named GristDocTour with columns Title, Body, Placement, and Location.",
@@ -1133,7 +1138,8 @@
         "Add to page": "Add to page",
         "Collapse widget": "Collapse widget",
         "Create a form": "Create a form",
-        "Duplicate widget": "Duplicate widget"
+        "Duplicate widget": "Duplicate widget",
+        "Download as TSV": "Download as TSV"
     },
     "ViewSectionMenu": {
         "(customized)": "(customized)",
@@ -3664,7 +3670,8 @@
         "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.": "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.",
         "An earlier version of this document was restored: it needs reloading.": "An earlier version of this document was restored: it needs reloading.",
         "To encrypt a document, first enable encryption on your account.": "To encrypt a document, first enable encryption on your account.",
-        "Attachment not found": "Attachment not found"
+        "Attachment not found": "Attachment not found",
+        "This is not a link to a Google Drive file": "This is not a link to a Google Drive file"
     },
     "EncryptionUI": {
         "End-to-end encryption": "End-to-end encryption",

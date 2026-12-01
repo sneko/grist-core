@@ -1,4 +1,5 @@
 import { copyEncryptedDocument, reportKeyGrant } from "app/client/encryption/EncryptionUI";
+import { downloadSection, LocalExportFormat } from "app/client/encryption/localExport";
 import { hooks } from "app/client/Hooks";
 import { loadUserManager } from "app/client/lib/imports";
 import { makeT } from "app/client/lib/localization";
@@ -59,10 +60,11 @@ export function buildShareMenuButton(pageModel: DocPageModel): DomContents {
       return dom.domComputed(pageModel.gristDoc, (gristDoc) => {
         // (The encryption session suggests owners to accept waiting members here.)
         gristDoc?.docComm.encryption?.setReviewMembers(() => { manageUsers(doc, pageModel).catch(reportError); });
-        // The server can't copy or export encrypted documents: copies are made by the browser.
+        // The server can't copy or export encrypted documents: exports are made by the browser.
         return shareButton(null, () => [
           menuManageUsers(doc, pageModel),
           menuEncryptedCopy(doc, pageModel),
+          menuLocalExports(pageModel),
         ]);
       });
     } else if (doc.isSnapshot) {
@@ -318,11 +320,44 @@ function menuEncryptedCopy(doc: Document, pageModel: DocPageModel) {
   const gristDoc = pageModel.gristDoc.get();
   const encryption = gristDoc?.docComm.encryption;
   if (!gristDoc || !encryption || !pageModel.appModel.currentValidUser) { return null; }
+  // (Sections end with a divider, as menuManageUsers() does.)
+  return [
+    menuItem(() => copyEncryptedDocument(gristDoc, doc), menuIcon("Copy"), t("Duplicate document"),
+      dom.cls("disabled", !encryption.canReadAll),
+      encryption.canReadAll ? null : hoverTooltip(t("Only members who can read all of the document can copy it")),
+      testId("tb-share-option"), testId("encrypted-copy")),
+    menuDivider(),
+  ];
+}
+
+/**
+ * Exports of end-to-end encrypted documents, built in the browser from the active widget.
+ */
+function menuLocalExports(pageModel: DocPageModel) {
+  const gristDoc = pageModel.gristDoc.get();
+  if (!gristDoc) { return null; }
+  const exportAs = (format: LocalExportFormat) => () => {
+    if (typeof gristDoc.activeViewId.get() !== "number") {
+      reportWarning(t("Exporting is only available from document pages. Please select a document page and try again."),
+        { key: "exporting-not-available" });
+      return;
+    }
+    downloadSection(gristDoc, format).catch(reportError);
+  };
   // (The last section: what comes before ends with a divider.)
-  return menuItem(() => copyEncryptedDocument(gristDoc, doc), menuIcon("Copy"), t("Duplicate document"),
-    dom.cls("disabled", !encryption.canReadAll),
-    encryption.canReadAll ? null : hoverTooltip(t("Only members who can read all of the document can copy it")),
-    testId("tb-share-option"), testId("encrypted-copy"));
+  return [
+    menuItemSubmenu(
+      () => [
+        menuItem(exportAs("csv"), t("Comma Separated Values (.csv)"), testId("tb-share-option")),
+        menuItem(exportAs("tsv"), t("Tab Separated Values (.tsv)"), testId("tb-share-option")),
+        menuItem(exportAs("xlsx"), t("Microsoft Excel (.xlsx)"), testId("tb-share-option")),
+      ],
+      {},
+      menuIcon("Download"),
+      t("Export as..."),
+      testId("tb-share-option"),
+    ),
+  ];
 }
 
 /**
