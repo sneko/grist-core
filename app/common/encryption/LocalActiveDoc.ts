@@ -53,6 +53,7 @@ import {
   isLockedCell, LOCKED_CELL, metaCellScopes, MetaContext, MetaLookup, MetaRows, sealActions, sealTables, unsealActions,
   unsealTables,
 } from "app/common/encryption/ColumnPrivacy";
+import { decryptFile, encryptFile, makeFileIdent, parseFileIdent } from "app/common/encryption/EncryptedAttachments";
 import {
   decryptBundle, decryptKeyRecord, decryptSnapshot, DocChangeBundle, DocSnapshotPayload,
   encryptBundle, encryptKeyRecord, encryptSnapshot,
@@ -76,10 +77,12 @@ import isEqual from "lodash/isEqual";
 export interface IEncryptionRelay {
   fetchActions(afterActionNum: number): Promise<EncryptedActionRecord[]>;
   pushAction(baseActionNum: number, keyId: string, payload: Base64): Promise<EncryptedPushResult>;
-  // Snapshots may be too big for a single message: the relay moves them by parts.
+  // Snapshots and files may be too big for a single message: the relay moves them by parts.
   saveSnapshot(actionNum: number, keyId: string, payload: Uint8Array, options?: { compact?: boolean }): Promise<void>;
   // The payload of a snapshot returned by opening the document, if it wasn't included.
   fetchSnapshot(snapshot: EncryptedSnapshotRecord): Promise<Uint8Array>;
+  uploadFile(ciphertext: Uint8Array): Promise<{ fileId: string }>;
+  fetchFile(fileId: string): Promise<Uint8Array>;
   getKeys(): Promise<EncryptionKeysResult>;
   listMembers(): Promise<EncryptionMember[]>;
   // With `snapshot`, it's saved along with the key change (see NewKeyRequest).
@@ -685,7 +688,10 @@ export class LocalActiveDoc {
    */
   private _metaContext(lookup?: MetaLookup): MetaContext {
     const fromDocData: MetaLookup = (tableId, rowId, colId) => this.docData?.getTable(tableId)?.getValue(rowId, colId);
-    return { rows: new MetaRows(lookup || fromDocData) };
+    return {
+      rows: new MetaRows(lookup || fromDocData),
+      keyScope: keyId => this._keyring.getKey(keyId)?.scope,
+    };
   }
 
   /**
@@ -999,7 +1005,8 @@ export class LocalActiveDoc {
   /**
    * Shares, with everyone, values that were private and no longer are (columns made public, and
    * formulas that were private because of them), as far as this member can read them: until
-   * then, members who couldn't read them still have them locked. Holds the mutex.
+   * then, members who couldn't read them still have them locked. Attachments of such columns
+   * get their keys replaced with ones everyone can use. Holds the mutex.
    */
   private async _revealIfNeeded() {
     if (!this.canEdit || !this._keyring.canUseScope(DOC_SCOPE)) { return; }
@@ -1017,8 +1024,14 @@ export class LocalActiveDoc {
         const result = await this._relay.pushAction(this._head, keyId, bytesToBase64(payload));
         if (!result.accepted) { return CONFLICT; }
         this._head = result.actionNum;
-        // (Our own engine has these values already.)
         this._sealedCells.applyActions(stored);
+        // Our own engine has these values already; only attachments' new keys are new to it.
+        const fileUpdates = stored.filter(a => a[1] === "_grist_Attachments");
+        if (fileUpdates.length > 0) {
+          await this._engine.call("apply_doc_actions_exactly", fileUpdates, this._options.engineUser);
+          this._emit(bundle, fileUpdates, [], [null],
+            { actionNum: result.actionNum, actionHash: await sha256Hex(payload), fromSelf: true });
+        }
         return false;
       });
       if (done) { return; }
@@ -1074,7 +1087,7 @@ export class LocalActiveDoc {
   /**
    * The next batch of values to reveal (see _revealIfNeeded()), as doc actions: up to
    * REVEAL_BATCH_CELLS values, of as many columns as fit (e.g. all of a small table made public),
-   * so that it takes as few changes as possible.
+   * so that it takes as few changes as possible. Then attachments (see _nextAttachmentReveal()).
    */
   private async _nextReveal(): Promise<DocAction[]> {
     const ctx = this._metaContext();
@@ -1116,7 +1129,36 @@ export class LocalActiveDoc {
       }
       if (cells >= REVEAL_BATCH_CELLS) { break; }
     }
-    return actions;
+    return actions.length > 0 ? actions : this._nextAttachmentReveal();
+  }
+
+  /**
+   * Attachments of columns made public have their file's key wrapped with the column's key: a
+   * batch of them re-encrypted with the document's key, as doc actions (or none if none's left).
+   */
+  private async _nextAttachmentReveal(): Promise<DocAction[]> {
+    const released = new Set(this._keyring.releasedScopes());
+    if (released.size === 0) { return []; }
+    const attachments = this.docData.getMetaTable("_grist_Attachments");
+    const updates: { rowId: number, fileIdent: string }[] = [];
+    for (const record of attachments.getRecords()) {
+      const ref = parseFileIdent(record.fileIdent);
+      const scope = ref && this._keyring.getKey(ref.keyId)?.scope;
+      if (!ref || !scope || !released.has(scope) || !this._keyring.holds(ref.keyId)) { continue; }
+      const data = await decryptFile(this._keyring, ref, await this._relay.fetchFile(ref.fileId));
+      const { ciphertext, ref: newRef } = await encryptFile(this._keyring, DOC_SCOPE, data);
+      const { fileId } = await this._relay.uploadFile(ciphertext);
+      updates.push({ rowId: record.id, fileIdent: makeFileIdent({ fileId, ...newRef }) });
+      if (updates.length >= 20) { break; }
+    }
+    if (updates.length === 0) { return []; }
+    const rowIds = updates.map(u => u.rowId);
+    const values = (colId: string) => rowIds.map(rowId => attachments.getValue(rowId, colId as any) as CellValue);
+    return [["BulkUpdateRecord", "_grist_Attachments", rowIds, {
+      fileIdent: updates.map(u => u.fileIdent),
+      fileName: values("fileName"), fileSize: values("fileSize"),
+      imageWidth: values("imageWidth"), imageHeight: values("imageHeight"),
+    }]];
   }
 
   /** Whether some values made public haven't been shared with everyone yet (see _revealIfNeeded()). */

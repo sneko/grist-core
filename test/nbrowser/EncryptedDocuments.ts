@@ -1,7 +1,7 @@
 /**
- * Encrypted documents, in the browser: creation, editing, private columns and tables, and the
- * guarantee that the server only ever stores ciphertext. Uses the mock provider (hardcoded key) in
- * place of a real key provider.
+ * Encrypted documents, in the browser: creation, editing, private columns and tables, attachments,
+ * and the guarantee that the server only ever stores ciphertext. Uses the mock provider (hardcoded
+ * key) in place of a real key provider.
  */
 import { decryptBundle, decryptSnapshot } from "app/common/encryption/EncryptedPayloads";
 import { MockKeyVault } from "app/common/encryption/EncryptionCrypto";
@@ -140,6 +140,31 @@ describe("EncryptedDocuments", function() {
       assert.equal(await gu.getCell({ col: "C", rowNum: 1 }).getText(), "CONFIDENTIAL84");
       await gu.redo();
       assert.equal(await gu.getCell({ col: "C", rowNum: 1 }).getText(), "SECRET84");
+    });
+
+    it("encrypts attachments in the browser", async function() {
+      // Upload a file as the attachments widgets do, and read it back as they show it.
+      const result = await driver.executeAsyncScript(`
+        const done = arguments[arguments.length - 1];
+        const docComm = window.gristDocPageModel.gristDoc.get().docComm;
+        const file = new File(["Top secret report"], "report.txt", { type: "text/plain" });
+        docComm.uploadEncryptedAttachments([file])
+          .then(ids => docComm.getEncryptedAttachmentUrl(ids[0]).then(url => fetch(url)).then(r => r.text())
+            .then(text => done({ ids, text })))
+          .catch(e => done({ error: String(e) }));
+      `) as any;
+      assert.isUndefined(result.error);
+      assert.equal(result.text, "Top secret report");
+      // The server only has it encrypted.
+      const db = await SQLiteDB.openDBRaw(path.join(server.testDocDir, `${docId}.grist`));
+      try {
+        const files = await db.all("SELECT payload FROM _gristsys_EncryptedFiles");
+        assert.lengthOf(files, 1);
+        assert.notInclude(Buffer.from(files[0].payload).toString("latin1"), "Top secret");
+      } finally {
+        await db.close();
+      }
+      assert.notInclude(await allStoredText(docId), "report.txt");
     });
 
     it("never sends its data to the server through the REST API", async function() {
@@ -656,6 +681,16 @@ describe("EncryptedDocuments", function() {
       }, ENGINE_LOAD_MS);
     }
 
+    /** The content of an attachment of the encrypted document open, as its browser decrypts it. */
+    async function readAttachment(attId: number): Promise<string> {
+      return driver.executeAsyncScript(`
+        const done = arguments[arguments.length - 1];
+        const docComm = window.gristDocPageModel.gristDoc.get().docComm;
+        docComm.getEncryptedAttachmentUrl(arguments[0]).then(u => fetch(u)).then(r => r.text())
+          .then(done, e => done(String(e)));
+      `, attId);
+    }
+
     before(async function() {
       // (Earlier tests signed in other members: sign in again, for real.)
       owner = await gu.session().user("user1").teamSite.login({});
@@ -663,6 +698,7 @@ describe("EncryptedDocuments", function() {
       docId = await ownerApi.newDoc({ name: "To encrypt" }, ws);
       cleanup.addAfterAll(() => ownerApi.deleteDoc(docId));
       await ownerApi.getDocAPI(docId).addRows("Table1", { A: ["alpha", "beta"], B: ["secret1", "secret2"] });
+      await ownerApi.getDocAPI(docId).uploadAttachment(new Blob(["attached report"]), "report.txt");
       // An access rule hides B from a member.
       const member = gu.translateUser("user3");
       await ownerApi.updateDocPermissions(docId, { users: { [member.email]: "viewers" } });
@@ -693,6 +729,8 @@ describe("EncryptedDocuments", function() {
       assert.deepEqual(await gu.getVisibleGridCells({ section: "TABLE1", cols: ["B"], rowNums: [1, 2] }),
         ["secret1", "secret2"]);
       assert.notInclude(await readableWithDocKeys(docId), "secret1");
+      // Its attachment too, encrypted in the browser.
+      assert.equal(await readAttachment(1), "attached report");
     });
 
     it("duplicates an encrypted document, in the browser", async function() {
@@ -718,6 +756,7 @@ describe("EncryptedDocuments", function() {
       assert.equal(copy.name, "Encrypted copy");
       assert.deepEqual(copy.options?.encryption, { version: 1 });
       assert.notInclude(await allStoredText(copyId), "alpha");
+      assert.equal(await readAttachment(1), "attached report");
     });
 
     it("restores earlier versions", async function() {
@@ -765,6 +804,11 @@ describe("EncryptedDocuments", function() {
         assert.isTrue(await driver.find(".test-encryption-encrypt").isDisplayed());
       }, 20000);
       assert.isFalse(await driver.find(".test-encrypted-tag").isPresent());
+      // Its attachment is a regular one again.
+      assert.equal(await driver.executeAsyncScript(`
+        const done = arguments[arguments.length - 1];
+        fetch(arguments[0]).then(r => r.text()).then(done, e => done(String(e)));
+      `, ownerApi.getDocAPI(docId).getAttachmentDownloadUrl(1)), "attached report");
     });
   });
 });

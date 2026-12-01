@@ -1,12 +1,15 @@
 /**
  * Tests the browser-side logic of encrypted documents: several "browsers", each with its own data
  * engine, editing one document through a relay that only ever sees ciphertext. Covers
- * collaboration, the ordering of changes, key replacement, private columns and tables, and restoring
- * and exporting documents.
+ * collaboration, the ordering of changes, key replacement, private columns and tables, attachments,
+ * and restoring and exporting documents.
  */
 import { TableDataAction } from "app/common/DocActions";
 import { makeAccessRuleActions } from "app/common/encryption/AccessRulesFromPrivacy";
 import { EncryptionAccessError, isLockedCell, LOCKED_CELL } from "app/common/encryption/ColumnPrivacy";
+import {
+  decryptFile, EncryptedFileRef, encryptFile, makeFileIdent, parseFileIdent,
+} from "app/common/encryption/EncryptedAttachments";
 import {
   decryptBundle, decryptSnapshot, DocChangeBundle, encryptBundle,
 } from "app/common/encryption/EncryptedPayloads";
@@ -817,6 +820,20 @@ describe("encryption/LocalActiveDoc", function() {
       assert.equal(relay.snapshots[relay.snapshots.length - 1].keyId, newKeyId);
     });
 
+    it("encrypts attachments with keys of their own", async function() {
+      const keyring = a.doc.keyring;
+      const data = new TextEncoder().encode("%PDF confidential");
+      const shared = await encryptFile(keyring, DOC_SCOPE, data);
+      const fileRef = { fileId: "f1", ...shared.ref };
+      assert.notInclude(Buffer.from(shared.ciphertext).toString("latin1"), "confidential");
+      assert.deepEqual(await decryptFile(b.doc.keyring, fileRef, shared.ciphertext), data);
+      // A file in the private column is only readable with its key.
+      const secret = await encryptFile(keyring, scope, data);
+      const secretRef = { fileId: "f2", ...secret.ref };
+      assert.deepEqual(await decryptFile(keyring, secretRef, secret.ciphertext), data);
+      await assert.isRejected(decryptFile(b.doc.keyring, secretRef, secret.ciphertext), MissingKeyError);
+    });
+
     it("makes a private column public again, sharing its values", async function() {
       await b.doc.sync();
       // Bob lost access to Salary above.
@@ -1069,6 +1086,20 @@ describe("encryption/LocalActiveDoc", function() {
       assert.notInclude(await readableWithDocKey(relay), "77777");
     });
 
+    it("seals the names and sizes of files attached in private columns", async function() {
+      const encrypted = await encryptFile(a.doc.keyring, scope, new TextEncoder().encode("%PDF payslip"));
+      const { fileId } = await a.client.uploadFile(encrypted.ciphertext);
+      await a.doc.applyUserActions([["AddRecord", "_grist_Attachments", null, {
+        fileName: "payslip-of-ana.pdf", fileSize: 12345, fileIdent: makeFileIdent({ fileId, ...encrypted.ref }),
+      }]]);
+      await syncAll();
+      const readable = await readableWithDocKey(relay);
+      assert.notInclude(readable, "payslip-of-ana");
+      assert.notInclude(readable, "12345");
+      assert.equal((await tableValues(b, "_grist_Attachments"))[3].fileName[0], "payslip-of-ana.pdf");
+      assert.equal((await tableValues(c, "_grist_Attachments"))[3].fileName[0], LOCKED_CELL);
+    });
+
     it("finds private columns used under names Python reads the same", async function() {
       await a.doc.applyUserActions([
         ["AddColumn", "Staff", "Wide", { type: "Any", isFormula: true, formula: "rec.\uFF33alary * 2" }],
@@ -1149,6 +1180,7 @@ describe("encryption/LocalActiveDoc", function() {
     let a: Participant;   // Owner holding the column's key.
     let c: Participant;   // Member who can't read it.
     let scope: string;
+    let fileRef: EncryptedFileRef;
 
     before(async function() {
       relay = await newRelay(carol);
@@ -1167,6 +1199,12 @@ describe("encryption/LocalActiveDoc", function() {
       scope = makeColumnScope();
       await a.doc.createScopeKey(scope, [{ ...alice, vaultUserId: vaultIdFor(alice) }], salaryRef);
       await a.doc.saveSnapshot({ compact: true });
+      const encrypted = await encryptFile(a.doc.keyring, scope, new TextEncoder().encode("%PDF payslip"));
+      const { fileId } = await a.client.uploadFile(encrypted.ciphertext);
+      fileRef = { fileId, ...encrypted.ref };
+      await a.doc.applyUserActions([["AddRecord", "_grist_Attachments", null, {
+        fileName: "payslip.pdf", fileSize: 12, fileIdent: makeFileIdent(fileRef),
+      }]]);
       c = await join(relay, carol);
     });
 
@@ -1197,6 +1235,13 @@ describe("encryption/LocalActiveDoc", function() {
       await a.doc.sync();   // (Waits for the sharing, done in the background.)
       await c.doc.sync();
       assert.deepInclude((await tableValues(c, "Staff"))[3], { Salary: [52100, 61300], Double: [104200, 122600] });
+      // Attachments of the column get keys everyone can use.
+      const attachments = await tableValues(c, "_grist_Attachments");
+      assert.equal(attachments[3].fileName[0], "payslip.pdf");
+      const newRef = parseFileIdent(attachments[3].fileIdent[0] as string)!;
+      assert.notEqual(newRef.keyId, fileRef.keyId);
+      const data = await decryptFile(c.doc.keyring, newRef, await c.client.fetchFile(newRef.fileId));
+      assert.equal(new TextDecoder().decode(data), "%PDF payslip");
       // Now snapshots can be saved, with the values.
       await c.doc.saveSnapshot();
       assert.equal(relay.snapshots[relay.snapshots.length - 1].actionNum, relay.head);

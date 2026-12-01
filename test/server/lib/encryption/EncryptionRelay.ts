@@ -383,6 +383,20 @@ describe("encryption/EncryptionRelay", function() {
       assert.isTrue((await call(alice, "getEncryptionKeys", docId)).keys.find((k: any) => k.current).rotateOnNextEdit);
     });
 
+    it("stores encrypted files", async function() {
+      const alice = await connect("chimpy@getgrist.com");
+      const kiwi = await connect("kiwi@getgrist.com");
+      const { fileId } = await call(alice, "uploadEncryptedFile", docId, b64("ciphertext of a file"));
+      assert.match(fileId, /^[0-9a-f]{32}$/);
+      assert.deepEqual(await call(kiwi, "fetchEncryptedFile", docId, fileId),
+        { payload: b64("ciphertext of a file"), size: 20 });
+      // Parts of it.
+      assert.deepEqual(await call(kiwi, "fetchEncryptedFile", docId, fileId, 14, 100),
+        { payload: b64("a file"), size: 20 });
+      await assert.isRejected(call(kiwi, "uploadEncryptedFile", docId, b64("x")), /No write access/);
+      await assert.isRejected(call(kiwi, "fetchEncryptedFile", docId, "0".repeat(32)), /not found/);
+    });
+
     it("prunes changes older than kept snapshots", async function() {
       const alice = await connect("chimpy@getgrist.com");
       await call(alice, "openEncryptedDoc", docId);
@@ -462,7 +476,7 @@ describe("encryption/EncryptionRelay", function() {
       await assert.isRejected(call(alice, "openEncryptedDoc", plainDocId), /not end-to-end encrypted/);
     });
 
-    it("moves big snapshots by parts", async function() {
+    it("moves big snapshots and files by parts", async function() {
       const alice = await connect("chimpy@getgrist.com");
       const kiwi = await connect("kiwi@getgrist.com");
       const opened: EncryptedDocOpenResult = await call(alice, "openEncryptedDoc", docId);
@@ -490,6 +504,12 @@ describe("encryption/EncryptionRelay", function() {
       // (An upload is used once.)
       await assert.isRejected(call(alice, "saveEncryptedSnapshot", docId, opened.head, docKeyId, { uploadId },
         { compact: true }), /Unknown or expired/);
+      // Same for files.
+      const fileUpload = await call(alice, "beginEncryptedUpload", docId);
+      await call(alice, "appendEncryptedUpload", docId, fileUpload, 0, big.toString("base64").slice(0, 4000));
+      const { fileId } = await call(alice, "uploadEncryptedFile", docId, { uploadId: fileUpload });
+      assert.deepEqual(await call(kiwi, "fetchEncryptedFile", docId, fileId, 0, 5),
+        { payload: b64("start"), size: 3000 });
     });
 
     it("keeps documents within their maximum size", async function() {
@@ -775,16 +795,7 @@ describe("encryption/EncryptionRelay", function() {
       regularDocId = await owner.newDoc({ name: "to encrypt" }, wsId);
       const docApi = owner.getDocAPI(regularDocId);
       await docApi.addRows("Table1", { A: ["secret one", "secret two"] });
-    });
-
-    it("refuses to encrypt documents with attachments, for now", async function() {
-      const attachmentsDocId = await owner.newDoc({ name: "with attachments" }, wsId);
-      await owner.getDocAPI(attachmentsDocId).uploadAttachment(new Blob(["attached content"]), "notes.txt");
-      const alice = await connect("chimpy@getgrist.com");
-      await assert.isRejected(call(alice, "beginDocEncryption", attachmentsDocId), /with attachments/);
-      // Not locked: it opens as usual.
-      assert.isNull(await call(alice, "getDocLock", attachmentsDocId));
-      await owner.deleteDoc(attachmentsDocId);
+      await docApi.uploadAttachment(new Blob(["attached content"]), "notes.txt");
     });
 
     it("encrypts regular documents", async function() {
@@ -794,6 +805,7 @@ describe("encryption/EncryptionRelay", function() {
       await assert.isRejected(call(bob, "beginDocEncryption", regularDocId), /access/i);
 
       const start = await call(alice, "beginDocEncryption", regularDocId);
+      assert.deepEqual(start.attachments.map((a: any) => a.size), [16]);
       assert.sameMembers(start.members.map((m: any) => m.email),
         ["chimpy@getgrist.com", "charon@getgrist.com", "kiwi@getgrist.com"]);
       // Members who had it open got disconnected from it (their browser reconnects), and can't open
@@ -810,8 +822,11 @@ describe("encryption/EncryptionRelay", function() {
       const data = Buffer.from(await call(alice, "fetchConversionData", regularDocId, 0, start.size), "base64");
       tables = unmarshalValue(await gunzip(data)).tables;
       assert.deepEqual(tables.Table1[3].A, ["secret one", "secret two"]);
+      const file = await call(alice, "fetchConversionFile", regularDocId, start.attachments[0].rowId, 0, 100);
+      assert.deepEqual(file, { payload: b64("attached content"), size: 16 });
 
       // Its new content goes next to it, until it's complete.
+      const { fileId } = await call(alice, "uploadEncryptedFile", regularDocId, b64("encrypted attachment"));
       const path = home.server.getStorageManager().getPath(regularDocId);
       assert.isTrue(await fse.pathExists(path + ".encrypting.tmp"));
       await assert.isRejected(call(alice, "commitDocEncryption", regularDocId, "doc~new",
@@ -825,6 +840,8 @@ describe("encryption/EncryptionRelay", function() {
       const opened: EncryptedDocOpenResult = await call(bob, "openEncryptedDoc", regularDocId);
       assert.deepInclude(opened.snapshot, { actionNum: 0, keyId: "doc~new", payload: b64("snapshot") });
       assert.deepEqual(opened.myKeys.map(k => k.keyId), ["doc~new"]);
+      assert.deepEqual(await call(bob, "fetchEncryptedFile", regularDocId, fileId),
+        { payload: b64("encrypted attachment"), size: 20 });
       // Nothing readable is left in its file.
       assert.isFalse(await fse.pathExists(path + ".encrypting.tmp"));
       assert.isFalse(await fse.pathExists(path + ".encrypting"));
@@ -851,6 +868,9 @@ describe("encryption/EncryptionRelay", function() {
       await assert.isRejected(call(bob, "pushEncryptedAction", regularDocId, 0, "doc~new", b64("c1")),
         /being changed by another member/);
 
+      const { fileIdent } = await call(alice, "uploadDecryptedFile", regularDocId, ".txt", b64("attached content"));
+      assert.match(fileIdent, /^[0-9a-f]{40}\.txt$/);
+      tables._grist_Attachments[3].fileIdent = [fileIdent];
       tables.Table1[3].A = ["secret one", "secret three"];
       const payload = await gzip(marshalValue({ tables }));
       await assert.isRejected(call(alice, "commitDocDecryption", regularDocId, 3, b64String(payload)),
@@ -862,6 +882,9 @@ describe("encryption/EncryptionRelay", function() {
       // A regular document again, without keys.
       assert.isNull((await owner.getDoc(regularDocId)).options?.encryption ?? null);
       assert.deepEqual((await owner.getDocAPI(regularDocId).getRows("Table1")).A, ["secret one", "secret three"]);
+      const resp = await fetch(owner.getDocAPI(regularDocId).getAttachmentDownloadUrl(1),
+        { headers: { Authorization: "Bearer api_key_for_chimpy" } });
+      assert.equal(await resp.text(), "attached content");
       assert.deepEqual(await home.dbManager.connection.manager.find(DocEncryptionKeyWrap,
         { where: { docId: regularDocId } }), []);
       await assert.isRejected(call(alice, "openEncryptedDoc", regularDocId), /not end-to-end encrypted/);

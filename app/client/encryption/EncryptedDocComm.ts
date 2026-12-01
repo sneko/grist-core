@@ -16,6 +16,9 @@ export class EncryptedDocComm extends DocComm {
     public readonly encryptedSession: EncryptedDocSession) {
     super(_encryptedComm, openResponse, docId, notifier);
     this.autoDispose(encryptedSession);
+    this.uploadEncryptedAttachments = (files, target) =>
+      this._encryptedComm.trackLocalWork(encryptedSession.uploadAttachments(files, target));
+    this.getEncryptedAttachmentUrl = attId => encryptedSession.getAttachmentUrl(attId);
     this.encryption = encryptedSession;
   }
 

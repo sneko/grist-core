@@ -426,6 +426,7 @@ export function runWithProgress(title: string,
 function describeStep(step: string): string {
   switch (step) {
     case "content": return t("Preparing the content…");
+    case "attachments": return t("Converting attachments…");
     case "saving": return t("Saving…");
     case "done": return t("Done");
     default: return t("Starting…");

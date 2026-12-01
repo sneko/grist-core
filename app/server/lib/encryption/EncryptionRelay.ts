@@ -12,8 +12,9 @@
  *  - createEncryptionKey (for a new column scope) and releaseEncryptionScope make columns private
  *    and public again: the server keeps track of which columns are private (ScopeBinding), as
  *    members could otherwise change it in the document;
- *  - beginEncryptedUpload, appendEncryptedUpload and fetchEncryptedSnapshot move snapshots too
- *    big for a single message, by parts;
+ *  - uploadEncryptedFile and fetchEncryptedFile store and return encrypted attachments;
+ *  - beginEncryptedUpload, appendEncryptedUpload and fetchEncryptedSnapshot move snapshots and
+ *    files too big for a single message, by parts;
  *  - listEncryptedSnapshots, getEncryptedSnapshot and restoreEncryptedSnapshot bring back an
  *    earlier version of the document, which lockEncryptedDoc keeps others from changing meanwhile
  *    (see docLocks.ts, also used to convert documents, see EncryptionConversion.ts).
@@ -51,8 +52,8 @@ import { In } from "typeorm";
 
 import type { EncryptionConversion } from "app/server/lib/encryption/EncryptionConversion";
 
-// Base64 of a change, or of a part of a snapshot, can't be bigger than this (the websocket
-// limit is 100MB). Bigger snapshots go by parts (see beginEncryptedUpload).
+// Base64 of a change, or of a part of a snapshot or file, can't be bigger than this (the websocket
+// limit is 100MB). Bigger snapshots and files go by parts (see beginEncryptedUpload).
 const MAX_PAYLOAD_LENGTH = 90e6;
 const MAX_KEY_LENGTH = 64 * 1024;
 
@@ -121,6 +122,10 @@ export class EncryptionRelay {
         this.initializeDoc(client, docId, init),
       releaseEncryptionScope: (client: Client, docId: string, scope: string, baseActionNum: number,
         record?: Base64) => this.releaseScope(client, docId, scope, baseActionNum, record),
+      uploadEncryptedFile: (client: Client, docId: string, payload: PayloadSource) =>
+        this.uploadFile(client, docId, payload),
+      fetchEncryptedFile: (client: Client, docId: string, fileId: string, offset?: number, length?: number) =>
+        this.fetchFile(client, docId, fileId, offset, length),
       listEncryptedSnapshots: (client: Client, docId: string) => this.listSnapshots(client, docId),
       getEncryptedSnapshot: (client: Client, docId: string, actionNum: number) =>
         this.getSnapshot(client, docId, actionNum),
@@ -533,6 +538,43 @@ export class EncryptionRelay {
     await this._authorize(client, docId, "owners");
     await this._keys.requestRotation(docId, scope);
     this._broadcast(docId, null, { type: "encryptedDocKeys", data: { docId } });
+  }
+
+  public async uploadFile(client: Client, docId: string, payload: PayloadSource): Promise<{ fileId: string }> {
+    checkPayloadSource(payload);
+    // Files of a document being encrypted go with its new content (see EncryptionConversion.ts).
+    const staging = this.conversions?.getStagingFile(client, docId);
+    if (staging) { return { fileId: await staging.saveFile(payload, client.authSession.userId ?? null) }; }
+    const auth = await this._authorize(client, docId, "editors");
+    const userId = this._requireUserId(client);
+    this._assertUnlocked(client, docId);
+    const fileId = await this._storage.withDoc(docId, { write: true }, async (file) => {
+      await this._checkSize(auth, file, typeof payload === "string" ? payload.length : 0);
+      // As for regular attachments (encryption adds a little).
+      const maxBytes = Number(process.env.GRIST_MAX_UPLOAD_ATTACHMENT_MB) * 1024 * 1024;
+      const size = typeof payload === "string" ? payload.length * 3 / 4 : await file.getUploadSize(payload.uploadId);
+      if (maxBytes && size > maxBytes * 1.1 + 1024) {
+        throw new ApiError("Attachment is too large", 413);
+      }
+      return file.saveFile(payload, userId);
+    });
+    return { fileId };
+  }
+
+  /**
+   * Returns an encrypted file, or part of it (from offset, up to length bytes), with its size.
+   * Files bigger than what one message can take are returned by parts.
+   */
+  public async fetchFile(client: Client, docId: string, fileId: string, offset: number = 0,
+    length: number = MAX_INLINE_BYTES): Promise<{ payload: Base64, size: number }> {
+    await this._authorize(client, docId, "viewers");
+    if (typeof fileId !== "string" || !/^[0-9a-f]{32}$/.test(fileId)) { throw new ApiError("Invalid file", 400); }
+    checkRange(offset, length);
+    return this._storage.withDoc(docId, { write: false }, async (file) => {
+      const size = await file.getFileSize(fileId);
+      if (size === null) { throw new ApiError("File not found", 404); }
+      return { payload: (await file.readFile(fileId, offset, length))!, size };
+    });
   }
 
   /** The snapshots the server keeps of the document (that it can be restored to). */

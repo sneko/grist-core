@@ -2,8 +2,8 @@
  * Browser side of converting documents to and from end-to-end encryption, and of copying
  * encrypted documents (see app/server/lib/encryption/EncryptionConversion.ts for the server side).
  * Each is done by a member who can read the whole document:
- *  - encryptDocument(): a regular document gets a document key, and its content gets encrypted
- *    with it, for its members who enabled encryption;
+ *  - encryptDocument(): a regular document gets a document key, and its content (and its
+ *    attachments) get encrypted with it, for its members who enabled encryption;
  *  - decryptDocument(): an encrypted document becomes a regular one. Its private columns become
  *    columns hidden by access rules from the members who couldn't read them;
  *  - copyDocument(): a new encrypted document gets the content of an encrypted one, under keys of
@@ -18,10 +18,11 @@ import { makeAccessRuleActions } from "app/common/encryption/AccessRulesFromPriv
 import {
   BlobTable, ColumnPrivacy, MetaContext, MetaRows, sealTables,
 } from "app/common/encryption/ColumnPrivacy";
+import { decryptFile, encryptFile, makeFileIdent, parseFileIdent } from "app/common/encryption/EncryptedAttachments";
 import { encryptSnapshot, marshalValue, unmarshalValue } from "app/common/encryption/EncryptedPayloads";
-import { bytesToBase64, gunzip, gzip, IKeyVault } from "app/common/encryption/EncryptionCrypto";
+import { base64ToBytes, bytesToBase64, gunzip, gzip, IKeyVault } from "app/common/encryption/EncryptionCrypto";
 import {
-  DOC_SCOPE, DocKeyRecord, EncryptionMember, makeColumnScope, makeKeyId,
+  Base64, DOC_SCOPE, DocKeyRecord, ENCRYPTED_PART_BYTES, EncryptionMember, makeColumnScope, makeKeyId,
 } from "app/common/encryption/EncryptionTypes";
 import { Keyring } from "app/common/encryption/Keyring";
 import { LocalActiveDoc } from "app/common/encryption/LocalActiveDoc";
@@ -77,7 +78,7 @@ export async function encryptDocument(comm: Comm, docId: string, userId: number,
     await prepareVault(vault);
 
     const start: {
-      size: number, members: Member[],
+      size: number, attachments: { rowId: number, size: number }[], members: Member[],
       columnAudiences: { colRef: number, userIds: number[] }[], droppedRules: number,
     } = await relay.call("beginDocEncryption");
     try {
@@ -127,6 +128,23 @@ export async function encryptDocument(comm: Comm, docId: string, userId: number,
       const tables: Tables = unmarshalValue(await gunzip(data)).tables;
       const privacy = ColumnPrivacy.fromMetaTables(tables._grist_Tables, tables._grist_Tables_column,
         keyring.bindingsAt(0));
+      const attachmentScopes = getAttachmentScopes(tables, privacy);
+
+      // Attachments, encrypted with the document key (or the key of the private column they're in).
+      const total = start.attachments.reduce((sum, a) => sum + a.size, 0) || 1;
+      let done = 0;
+      const idents = new Map<number, string>();
+      for (const attachment of start.attachments) {
+        onProgress(0.1 + 0.8 * done / total, "attachments");
+        const fileData = await fetchByParts(attachment.size, (offset, length) =>
+          relay.call("fetchConversionFile", attachment.rowId, offset, length));
+        const { ciphertext, ref } = await encryptFile(keyring, attachmentScopes.get(attachment.rowId) || DOC_SCOPE,
+          fileData);
+        const { fileId } = await relay.uploadFile(ciphertext);
+        idents.set(attachment.rowId, makeFileIdent({ fileId, ...ref }));
+        done += attachment.size;
+      }
+      setColumn(tables._grist_Attachments, "fileIdent", (rowId, value) => idents.get(rowId) ?? value);
 
       onProgress(0.9, "saving");
       // Private values sealed with their columns' keys, as in any snapshot.
@@ -165,6 +183,26 @@ export async function decryptDocument(relay: CommRelay, docId: string, localDoc:
       const content = await localDoc.exportPlain(makeAccessRuleActions(localDoc.docData, localDoc.privacy, keyring,
         members));
       const tables = content.tables;
+
+      // Attachments, decrypted.
+      const attachments = tables._grist_Attachments;
+      const fileIdents = attachments[3].fileIdent as string[];
+      const sizes = attachments[3].fileSize as number[];
+      const total = sizes.reduce((sum, size) => sum + (size || 0), 0) || 1;
+      let done = 0;
+      const newIdents: string[] = [];
+      for (const [i, fileIdent] of fileIdents.entries()) {
+        onProgress(0.05 + 0.8 * done / total, "attachments");
+        const ref = parseFileIdent(fileIdent);
+        if (!ref) { newIdents.push(fileIdent); continue; }
+        const data = await decryptFile(keyring, ref, await relay.fetchFile(ref.fileId));
+        const ext = (/\.[A-Za-z0-9_-]{1,20}$/.exec(String(attachments[3].fileName[i] || "")) || [""])[0];
+        const result: { fileIdent: string } = await relay.call("uploadDecryptedFile", ext.toLowerCase(),
+          await relay.send(data));
+        newIdents.push(result.fileIdent);
+        done += sizes[i] || 0;
+      }
+      attachments[3].fileIdent = newIdents;
 
       onProgress(0.9, "saving");
       const payload = await gzip(marshalValue({ tables }));
@@ -243,6 +281,26 @@ export async function copyDocument(comm: Comm, newDocId: string, source: {
     });
     const privacy = ColumnPrivacy.fromMetaTables(tables._grist_Tables, tables._grist_Tables_column,
       keyring.bindingsAt(0));
+    const attachmentScopes = getAttachmentScopes(tables, privacy);
+
+    // Attachments, under the new document's keys.
+    const attachments = tables._grist_Attachments;
+    const sizes = (attachments[3].fileSize || []) as number[];
+    const total = sizes.reduce((sum, size) => sum + (size || 0), 0) || 1;
+    let done = 0;
+    const idents: string[] = [];
+    for (const [i, fileIdent] of ((attachments[3].fileIdent || []) as string[]).entries()) {
+      onProgress(0.05 + 0.85 * done / total, "attachments");
+      const ref = parseFileIdent(fileIdent);
+      if (!ref) { idents.push(fileIdent); continue; }
+      const data = await decryptFile(source.keyring, ref, await source.relay.fetchFile(ref.fileId));
+      const { ciphertext, ref: newRef } = await encryptFile(keyring,
+        attachmentScopes.get(attachments[2][i]) || DOC_SCOPE, data);
+      const { fileId } = await relay.uploadFile(ciphertext);
+      idents.push(makeFileIdent({ fileId, ...newRef }));
+      done += sizes[i] || 0;
+    }
+    if (attachments[3].fileIdent) { attachments[3].fileIdent = idents; }
 
     onProgress(0.9, "saving");
     const payload = await sealInitialSnapshot(tables, privacy, keyring, docKey.keyId);
@@ -270,6 +328,7 @@ async function sealInitialSnapshot(tables: Tables, privacy: ColumnPrivacy, keyri
       const index = table ? table[2].indexOf(rowId) : -1;
       return index >= 0 ? table[3][colId]?.[index] : undefined;
     }),
+    keyScope: id => keyring.getKey(id)?.scope,
   };
   const sealed = await sealTables(tables, privacy, keyring, 0, blobs, ctx, new SealedCells().makeCarrier(() => "Any"));
   return encryptSnapshot(keyring, docKeyId, {
@@ -278,6 +337,51 @@ async function sealInitialSnapshot(tables: Tables, privacy: ColumnPrivacy, keyri
   });
 }
 
+/**
+ * Which attachments are in private columns (and so get encrypted with their keys): attachment id
+ * -> scope. Those also in columns everyone can read stay under the document key.
+ */
+function getAttachmentScopes(tables: Tables, privacy: ColumnPrivacy): Map<number, string> {
+  const result = new Map<number, string>();
+  const shared = new Set<number>();
+  const columns = tables._grist_Tables_column;
+  const tableIds = new Map(tables._grist_Tables[2].map((ref, i) => [ref, String(tables._grist_Tables[3].tableId[i])]));
+  columns[2].forEach((_, i) => {
+    if (columns[3].type[i] !== "Attachments") { return; }
+    const tableId = tableIds.get(columns[3].parentId[i] as number);
+    const colId = String(columns[3].colId[i]);
+    const values = tableId ? tables[tableId]?.[3][colId] : undefined;
+    if (!tableId || !values) { return; }
+    const scope = privacy.scopesOf(tableId, colId)[0];
+    for (const value of values) {
+      if (!Array.isArray(value) || value[0] !== "L") { continue; }
+      for (const attId of value.slice(1) as number[]) {
+        if (scope) { result.set(attId, scope); } else { shared.add(attId); }
+      }
+    }
+  });
+  for (const attId of shared) { result.delete(attId); }
+  return result;
+}
+
+function setColumn(table: TableDataAction | undefined, colId: string, fn: (rowId: number, value: any) => any) {
+  if (!table?.[3][colId]) { return; }
+  table[3][colId] = table[3][colId].map((value, i) => fn(table[2][i], value));
+}
+
 function mapColumns(columns: Record<string, unknown>, fn: () => any[]) {
   return Object.fromEntries(Object.keys(columns).map(colId => [colId, fn()]));
+}
+
+async function fetchByParts(size: number,
+  fetchPart: (offset: number, length: number) => Promise<{ payload: Base64 }>): Promise<Uint8Array> {
+  const result = new Uint8Array(size);
+  for (let offset = 0; offset < size || offset === 0; offset += ENCRYPTED_PART_BYTES) {
+    const part = base64ToBytes((await fetchPart(offset, Math.min(ENCRYPTED_PART_BYTES, Math.max(size - offset, 1))))
+      .payload);
+    if (offset + part.length > size) { throw new Error("Invalid content received from the server"); }
+    result.set(part, offset);
+    if (size === 0) { break; }
+  }
+  return result;
 }

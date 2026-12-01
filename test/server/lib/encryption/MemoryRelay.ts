@@ -28,6 +28,7 @@ export class MemoryRelay {
   public pushes = { accepted: 0, refused: 0, denied: 0 };
   // Every push attempt, in order, by member.
   public pushLog: { userId: number, baseActionNum: number, keyId: string, outcome: string }[] = [];
+  public files = new Map<string, Base64>();
   // How many snapshots were saved along with key changes.
   public keyChangeSnapshots = 0;
   // Broadcasts can be held back, to simulate changes crossing in flight.
@@ -266,6 +267,18 @@ export class RelayClient implements IEncryptionRelay {
     const found = this._relay.snapshots.find(s => s.actionNum === snapshot.actionNum);
     if (!found) { throw new Error("Snapshot not found"); }
     return base64ToBytes(found.payload);
+  }
+
+  public async uploadFile(ciphertext: Uint8Array) {
+    const fileId = Math.random().toString(16).slice(2).padEnd(32, "0").slice(0, 32);
+    this._relay.files.set(fileId, bytesToBase64(ciphertext));
+    return { fileId };
+  }
+
+  public async fetchFile(fileId: string) {
+    const payload = this._relay.files.get(fileId);
+    if (payload === undefined) { throw new Error("File not found"); }
+    return base64ToBytes(payload);
   }
 
   public async getKeys() {

@@ -42,9 +42,10 @@
  * end up with the same document).
  */
 import { CellValue, DocAction, TableDataAction } from "app/common/DocActions";
+import { parseFileIdent } from "app/common/encryption/EncryptedAttachments";
 import { marshalValue, unmarshalValue } from "app/common/encryption/EncryptedPayloads";
 import { base64ToBytes, bytesToBase64 } from "app/common/encryption/EncryptionCrypto";
-import { tableTarget } from "app/common/encryption/EncryptionTypes";
+import { isColumnScope, tableTarget } from "app/common/encryption/EncryptionTypes";
 import { Keyring, MissingKeyError } from "app/common/encryption/Keyring";
 import { isLockedCell, LOCKED_CELL } from "app/common/encryption/LockedCell";
 import { getDefaultForType, getReferencedTableId } from "app/common/gristTypes";
@@ -441,6 +442,7 @@ const PRIVATE_META_FIELDS: { [tableId: string]: { fields: string[], dependsOn: s
   _grist_Views_section_field: { fields: ["filter"], dependsOn: "colRef" },
   _grist_Cells: { fields: ["content"], dependsOn: "colRef" },
   _grist_Tables_column: { fields: ["widgetOptions"], dependsOn: "type" },
+  _grist_Attachments: { fields: ["fileName", "fileSize", "imageWidth", "imageHeight"], dependsOn: "fileIdent" },
 };
 
 export function hasPrivateMetaFields(tableId: string): boolean {
@@ -483,6 +485,8 @@ export class MetaRows {
 /** What metadata privacy needs to know. */
 export interface MetaContext {
   rows: MetaRows;
+  // The scope of a key (for attachments: the key their file's key is wrapped with).
+  keyScope: (keyId: string) => string | undefined;
 }
 
 /**
@@ -502,6 +506,11 @@ export function metaCellScopes(privacy: { scopesOfRef(colRef: number): string[] 
   switch (tableId) {
     case "_grist_Tables_column":
       return (value === "Choice" || value === "ChoiceList") ? privacy.scopesOfRef(rowId) : [];
+    case "_grist_Attachments": {
+      const ref = typeof value === "string" ? parseFileIdent(value) : null;
+      const scope = ref ? ctx.keyScope(ref.keyId) : undefined;
+      return (scope && isColumnScope(scope)) ? [scope] : [];
+    }
     default:
       return typeof value === "number" ? privacy.scopesOfRef(value) : [];
   }
@@ -871,6 +880,7 @@ export async function unsealTables(tables: { [tableId: string]: any }, blobs: Se
       const index = table?.[2]?.indexOf(rowId);
       return (index !== undefined && index >= 0) ? table[3][colId]?.[index] : undefined;
     }),
+    keyScope: keyId => keyring.getKey(keyId)?.scope,
   };
   const result: { [tableId: string]: TableDataAction } = {};
   for (const [tableId, tableData] of Object.entries(tables)) {

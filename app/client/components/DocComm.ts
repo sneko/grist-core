@@ -65,6 +65,11 @@ export class DocComm extends Disposable implements ActiveDocAPI {
   // For encrypted documents: keys, members and private columns (see EncryptionUI.ts).
   public encryption?: IDocEncryption;
 
+  // Encrypted documents (see EncryptedDocComm) handle attachments themselves: they are encrypted
+  // in the browser, and only shown decrypted there.
+  public uploadEncryptedAttachments?: (files: File[], target?: { tableId: string, colId: string }) => Promise<number[]>;
+  public getEncryptedAttachmentUrl?: (attId: number) => Promise<string>;
+
   // We save the clientId that was used when opening the doc. If it changes (e.g. reconnecting to
   // another server), it would be incorrect to use the new clientId without re-opening the doc
   // (which is handled by App.ts). This way, Comm can protect against mismatched clientIds.

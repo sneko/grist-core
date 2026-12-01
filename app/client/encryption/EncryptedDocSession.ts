@@ -12,7 +12,8 @@
  *  4. Follow changes from other browsers, as the server forwards them.
  *
  * It also offers what the rest of the client needs to manage private columns and tables (see
- * EncryptionUI.ts), and to restore, copy or decrypt the document (see DocConversion.ts).
+ * EncryptionUI.ts), to restore, copy or decrypt the document (see DocConversion.ts), and its
+ * encrypted attachments.
  */
 import { Comm } from "app/client/components/Comm";
 import { copyDocument, decryptDocument, ProgressCallback } from "app/client/encryption/DocConversion";
@@ -21,12 +22,14 @@ import { isLockedHere, lockingHere, showLockOverlay } from "app/client/encryptio
 import { IDocEncryption, KeyGrantResult } from "app/client/encryption/types";
 import { WorkerEngine } from "app/client/encryption/WorkerEngine";
 import { makeT } from "app/client/lib/localization";
+import { checkBrowserUploadSizeLimit } from "app/client/lib/uploads";
 import { reportError, reportMessage } from "app/client/models/errors";
 import { bigBasicButton, bigPrimaryButton } from "app/client/ui2018/buttons";
 import { cssModalBody, cssModalButtons, cssModalTitle, modal } from "app/client/ui2018/modals";
 import { ActiveDocAPI } from "app/common/ActiveDocAPI";
 import { CommEncryptedDocAction, CommEncryptedDocKeys, CommEncryptedDocLock } from "app/common/CommTypes";
 import { OpenLocalDocResult } from "app/common/DocListAPI";
+import { decryptFile, encryptFile, makeFileIdent, parseFileIdent } from "app/common/encryption/EncryptedAttachments";
 import { base64ToBytes, bytesToBase64, IKeyVault, KeyRecipient } from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, DocKeyRecord, DocLockInfo, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedDocOpenResult,
@@ -41,12 +44,17 @@ import { EncryptionClientConfig } from "app/common/gristUrls";
 import { pickDocLocale } from "app/common/Locales";
 import { User } from "app/common/User";
 
+import { Semaphore } from "async-mutex";
 import { Disposable, dom, Emitter } from "grainjs";
 
 const t = makeT("EncryptedDocSession");
 
 // Keep formulas depending on the current time up to date, as the server does for regular docs.
 const UPDATE_CURRENT_TIME_MS = 60 * 60 * 1000;
+
+// Decrypted attachments kept around (as blob URLs), and how many get fetched at once.
+const MAX_CACHED_ATTACHMENTS = 50;
+const MAX_PARALLEL_ATTACHMENT_FETCHES = 4;
 
 // docFDs for encrypted documents are made up locally; negative ones never collide with the
 // server's.
@@ -111,6 +119,18 @@ export class CommRelay implements IEncryptionRelay {
   public shareKeys(wraps: DocKeyRecord[]): Promise<void> { return this._call("shareEncryptionKeys", wraps); }
   public revokeKeys(userIds: number[], scope?: string): Promise<void> {
     return this._call("revokeEncryptionKeys", userIds, scope);
+  }
+
+  public async uploadFile(ciphertext: Uint8Array): Promise<{ fileId: string }> {
+    return this._call("uploadEncryptedFile", await this._send(ciphertext));
+  }
+
+  public async fetchFile(fileId: string): Promise<Uint8Array> {
+    const first: { payload: Base64, size: number } =
+      await this._call("fetchEncryptedFile", fileId, 0, ENCRYPTED_PART_BYTES);
+    if (first.size <= ENCRYPTED_PART_BYTES) { return base64ToBytes(first.payload); }
+    return this.receive(first.size, async (offset, length) => offset === 0 ? first.payload :
+      (await this._call("fetchEncryptedFile", fileId, offset, length)).payload);
   }
 
   /** A payload as the server takes it: inline if small enough, or uploaded by parts first. */
@@ -234,6 +254,9 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   // Which columns are private, as last told to the rest of the client (see _emitDocUserAction()).
   private _lastPrivacy = "";
   private _lockOverlay?: ReturnType<typeof showLockOverlay>;
+  // Decrypted attachments, as blob URLs: most recently used last.
+  private _attachmentUrls = new Map<number, Promise<string>>();
+  private _attachmentFetches = new Semaphore(MAX_PARALLEL_ATTACHMENT_FETCHES);
 
   private constructor(
     private _comm: Comm,
@@ -253,6 +276,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this._comm.stopListening(this._comm, "encryptedDocLock", this._onDocLock);
       this._lockOverlay?.close();
       this._comm.stopListening(this._comm, "clientConnect", this._onConnect);
+      for (const url of this._attachmentUrls.values()) { url.then(u => URL.revokeObjectURL(u)).catch(() => {}); }
     });
   }
 
@@ -503,6 +527,63 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return (await this.listMembers()).filter(m => current && m.keyIds.includes(current.keyId));
   }
 
+  /**
+   * Encrypts and stores files, and adds them as attachments to the document. Each file gets a key
+   * of its own, wrapped with the key of the column it's attached in (if it's private) or of the
+   * document. Returns the ids of the new attachment records.
+   */
+  public async uploadAttachments(files: File[], target?: { tableId: string, colId: string }): Promise<number[]> {
+    checkBrowserUploadSizeLimit(files, "attachment");
+    const scopes = target ? this.privacy.scopesOf(target.tableId, target.colId) : [];
+    const scope = scopes[0] || DOC_SCOPE;
+    const records: Record<string, any>[] = [];
+    for (const file of files) {
+      const data = new Uint8Array(await file.arrayBuffer());
+      const { ciphertext, ref } = await encryptFile(this._keyring, scope, data);
+      const { fileId } = await this._relay.uploadFile(ciphertext);
+      const size = await getImageSize(file);
+      records.push({
+        fileName: file.name,
+        fileSize: file.size,
+        fileIdent: makeFileIdent({ fileId, ...ref }),
+        timeUploaded: Date.now() / 1000,
+        imageWidth: size?.width || 0,
+        imageHeight: size?.height || 0,
+      });
+    }
+    const result = await this._localDoc.applyUserActions([
+      ["BulkAddRecord", "_grist_Attachments", records.map(() => null), {
+        fileName: records.map(r => r.fileName),
+        fileSize: records.map(r => r.fileSize),
+        fileIdent: records.map(r => r.fileIdent),
+        timeUploaded: records.map(r => r.timeUploaded),
+        imageWidth: records.map(r => r.imageWidth),
+        imageHeight: records.map(r => r.imageHeight),
+      }],
+    ]);
+    return result.retValues[0];
+  }
+
+  /** Returns a (local, blob) URL to the decrypted content of an attachment. */
+  public getAttachmentUrl(attId: number): Promise<string> {
+    let url = this._attachmentUrls.get(attId);
+    if (url) {
+      this._attachmentUrls.delete(attId);
+    } else {
+      url = this._attachmentFetches.runExclusive(() => this._fetchAttachment(attId)).then(({ data, fileName }) =>
+        URL.createObjectURL(new Blob([data as BlobPart], { type: guessMimeType(fileName) })));
+      url.catch(() => this._attachmentUrls.delete(attId));
+    }
+    this._attachmentUrls.set(attId, url);
+    // Release the least recently used ones (what's shown already stays shown).
+    for (const [oldId, oldUrl] of this._attachmentUrls) {
+      if (this._attachmentUrls.size <= MAX_CACHED_ATTACHMENTS) { break; }
+      this._attachmentUrls.delete(oldId);
+      oldUrl.then(u => setTimeout(() => URL.revokeObjectURL(u), 10000)).catch(() => {});
+    }
+    return url;
+  }
+
   /** Whether the user can read all of the document (needed to decrypt or copy it). */
   public get canReadAll() { return this._localDoc.canReadAll; }
 
@@ -597,6 +678,14 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       await this._keyring.vault.getRegisteredUsers(known.map(m => vaultIdOf(m)!));
     const ready = known.filter(m => registered.has(vaultIdOf(m)!));
     return { ready, notReady: members.filter(m => !ready.includes(m)) };
+  }
+
+  private async _fetchAttachment(attId: number) {
+    const record = this._localDoc.docData.getMetaTable("_grist_Attachments").getRecord(attId);
+    const ref = record && parseFileIdent(record.fileIdent);
+    if (!ref) { throw new Error(t("Attachment not found")); }
+    const ciphertext = await this._relay.fetchFile(ref.fileId);
+    return { data: await decryptFile(this._keyring, ref, ciphertext), fileName: record.fileName };
   }
 
   private async _open(openResult: EncryptedDocOpenResult, onOpenStep: (step: string) => void) {
@@ -929,4 +1018,26 @@ function offerReload(message: string) {
     cssModalBody(message),
     cssModalButtons(bigPrimaryButton(t("Reload"), dom.on("click", () => window.location.reload()))),
   ], { noClickAway: true, noEscapeKey: true });
+}
+
+async function getImageSize(file: File): Promise<{ width: number, height: number } | null> {
+  if (!file.type.startsWith("image/") || typeof createImageBitmap === "undefined") { return null; }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const size = { width: bitmap.width, height: bitmap.height };
+    bitmap.close();
+    return size;
+  } catch (e) {
+    return null;
+  }
+}
+
+function guessMimeType(fileName: string): string {
+  const ext = fileName.split(".").pop()?.toLowerCase() || "";
+  const types: Record<string, string> = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+    // Not SVG: opened from a blob URL, it would run scripts with the page's origin.
+    pdf: "application/pdf", txt: "text/plain", csv: "text/csv",
+  };
+  return types[ext] || "application/octet-stream";
 }

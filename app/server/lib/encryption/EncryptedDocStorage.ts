@@ -5,6 +5,7 @@
  *  - the document's history, as a linear series of encrypted changes (and key changes);
  *  - encrypted snapshots of the whole document, so that opening it doesn't require replaying
  *    its whole history;
+ *  - encrypted files (attachments);
  *  - uploads in progress, for snapshots and files too big for a single message.
  *
  * The server can't read any of it. The one rule it enforces is ordering: a change is accepted
@@ -52,6 +53,12 @@ const CREATE_TABLES = `
   CREATE TABLE IF NOT EXISTS _gristsys_EncryptedSnapshots (
     actionNum INTEGER PRIMARY KEY,
     keyId TEXT NOT NULL,
+    payload BLOB NOT NULL,
+    userId INTEGER,
+    timeMs INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS _gristsys_EncryptedFiles (
+    fileId TEXT PRIMARY KEY,
     payload BLOB NOT NULL,
     userId INTEGER,
     timeMs INTEGER NOT NULL
@@ -234,6 +241,30 @@ export class EncryptedDocFile {
       await this.db.run("DELETE FROM _gristsys_EncryptedActions WHERE actionNum <= ?", oldestKept);
       return true;
     });
+  }
+
+  public async saveFile(source: PayloadSource, userId: number | null): Promise<string> {
+    const fileId = crypto.randomBytes(16).toString("hex");
+    return this.db.execTransaction(async () => {
+      await this.db.run("INSERT INTO _gristsys_EncryptedFiles (fileId, payload, userId, timeMs) VALUES (?, ?, ?, ?)",
+        fileId, await this.takePayload(source), userId, Date.now());
+      return fileId;
+    });
+  }
+
+  /** A file's size, or null if there's no such file. */
+  public async getFileSize(fileId: string): Promise<number | null> {
+    const row = await this.db.get("SELECT length(payload) AS size FROM _gristsys_EncryptedFiles WHERE fileId = ?",
+      fileId);
+    return row ? row.size : null;
+  }
+
+  /** Returns part of a file. */
+  public async readFile(fileId: string, offset: number, length: number): Promise<Base64 | null> {
+    const row = await this.db.get(
+      "SELECT substr(payload, ?, ?) AS part FROM _gristsys_EncryptedFiles WHERE fileId = ?",
+      offset + 1, length, fileId);
+    return row ? toBase64(row.part) : null;
   }
 
   /** Starts an upload, for a payload too big for a single message. Returns its id. */

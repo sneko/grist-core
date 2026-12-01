@@ -16,10 +16,12 @@ import { IModalControl, modal } from "app/client/ui2018/modals";
 import { renderFileType } from "app/client/widgets/AttachmentsWidget";
 import { FieldOptions, NewBaseEditor } from "app/client/widgets/NewBaseEditor";
 import { CellValue } from "app/common/DocActions";
+import { isLockedCell } from "app/common/encryption/LockedCell";
 import { clamp } from "app/common/gutil";
 import { SingleCell } from "app/common/TableData";
 import { UploadResult } from "app/common/uploads";
 import { DocAPI } from "app/common/UserAPI";
+import { LOCKED_CELL_TEXT } from "app/common/ValueFormatter";
 
 import { dom, LiveIndex, makeLiveIndex, styled } from "grainjs";
 import { MutableObsArray, obsArray, ObsArray, observable, Observable } from "grainjs";
@@ -42,6 +44,9 @@ interface Attachment {
 
   // Whether the attachment is an image, indicated by the presence of imageHeight in the record.
   hasPreview: boolean;
+  // Set for attachments of encrypted documents, whose type comes from their name only (which any
+  // member can set): only safe types get embedded.
+  encrypted?: boolean;
 
   // The download URL of the attachment; served with Content-Disposition of "attachment".
   url: Observable<string>;
@@ -64,9 +69,12 @@ export class AttachmentsEditor extends NewBaseEditor {
   private _isUploading: Observable<boolean>;
   private _index: LiveIndex;
   private _selected: Computed<Attachment | null>;
+  private _target: { tableId: string, colId: string };
+  private _encryptedUrlLoaders = new Map<number, () => void>();
 
   constructor(options: FieldOptions) {
     super(options);
+    this._target = { tableId: options.field.column().table().tableId(), colId: options.field.colId() };
 
     const docData: DocData = options.gristDoc.docData;
     const cellValue: CellValue = options.cellValue;
@@ -89,17 +97,21 @@ export class AttachmentsEditor extends NewBaseEditor {
     this._rowIds = obsArray(Array.isArray(cellValue) ? cellValue.slice(1) as number[] : []);
     this._attachments = computedArray(this._rowIds, (val: number): Attachment => {
       const fileIdent: string = this._attachmentsTable.getValue(val, "fileIdent")!;
-      const fileType = mimeTypes.lookup(fileIdent) || "application/octet-stream";
-      const filename: Observable<string> =
-        observable(this._attachmentsTable.getValue(val, "fileName")!);
+      // (Encrypted documents' fileIdent has no extension: then look at the file's name.)
+      const fileType = mimeTypes.lookup(fileIdent) ||
+        mimeTypes.lookup(this._attachmentsTable.getValue(val, "fileName") || "") || "application/octet-stream";
+      // (Names of files attached in private columns are locked for those who can't read them.)
+      const name = this._attachmentsTable.getValue(val, "fileName")!;
+      const filename: Observable<string> = observable(isLockedCell(name) ? LOCKED_CELL_TEXT : name);
       return {
         rowId: val,
         fileIdent,
         fileType,
         filename,
         hasPreview: Boolean(this._attachmentsTable.getValue(val, "imageHeight")),
-        url: computed(use => this._getUrl(cell, val, use(filename))),
-        inlineUrl: computed(use => this._getUrl(cell, val, use(filename), true)),
+        encrypted: Boolean(this._docComm.getEncryptedAttachmentUrl),
+        url: this._makeUrl(cell, val, filename),
+        inlineUrl: this._makeUrl(cell, val, filename, true),
       };
     });
     this._index = makeLiveIndex(this, this._attachments, initRowIndex);
@@ -107,6 +119,10 @@ export class AttachmentsEditor extends NewBaseEditor {
       const index = use(this._index);
       return index === null ? null : use(this._attachments)[index];
     }));
+    // Encrypted attachments get fetched and decrypted when shown.
+    const loadSelected = (att: Attachment | null) => { if (att) { this._encryptedUrlLoaders.get(att.rowId)?.(); } };
+    this.autoDispose(this._selected.addListener(loadSelected));
+    loadSelected(this._selected.get());
     this._isUploading = Observable.create(this, false);
   }
 
@@ -220,6 +236,24 @@ export class AttachmentsEditor extends NewBaseEditor {
     att.filename.set(this._attachmentsTable.getValue(att.rowId, "fileName")!);
   }
 
+  // The attachment's url, or for encrypted documents, a local url to its decrypted content (once
+  // available).
+  private _makeUrl(cell: SingleCell | null, attId: number, filename: Observable<string>,
+    inline?: boolean): Observable<string> {
+    const getEncryptedUrl = this._docComm.getEncryptedAttachmentUrl;
+    if (!getEncryptedUrl) { return computed(use => this._getUrl(cell, attId, use(filename), inline)); }
+    const url = observable("");
+    const previous = this._encryptedUrlLoaders.get(attId);
+    let loaded = false;
+    this._encryptedUrlLoaders.set(attId, () => {
+      previous?.();
+      if (loaded) { return; }
+      loaded = true;
+      getEncryptedUrl(attId).then(u => url.set(u)).catch(reportError);
+    });
+    return url;
+  }
+
   private _getUrl(
     cell: SingleCell | null,
     attId: number,
@@ -248,6 +282,9 @@ export class AttachmentsEditor extends NewBaseEditor {
     try {
       const files = await selectPicker({ multiple: true });
       if (!files.length) { return; }
+      if (this._docComm.uploadEncryptedAttachments) {
+        return await this._encryptAndAdd(files);
+      }
       checkBrowserUploadSizeLimit(files, "attachment");
       const uploadResult = await this._docApi.upload(files, {
         onProgress: (progress) => {
@@ -269,6 +306,9 @@ export class AttachmentsEditor extends NewBaseEditor {
   private async _upload(files: FileList): Promise<void> {
     try {
       const fileArray = Array.from(files);
+      if (this._docComm.uploadEncryptedAttachments) {
+        return await this._encryptAndAdd(fileArray);
+      }
       checkBrowserUploadSizeLimit(fileArray, "attachment");
       const uploadResult = await this._docApi.upload(fileArray, {
         onProgress: (progress) => {
@@ -287,9 +327,22 @@ export class AttachmentsEditor extends NewBaseEditor {
     }
   }
 
+  // For encrypted documents: files are encrypted in the browser, then added.
+  private async _encryptAndAdd(files: File[]): Promise<void> {
+    this._isUploading.set(true);
+    try {
+      this._addIds(await this._docComm.uploadEncryptedAttachments!(files, this._target));
+    } finally {
+      if (!this.isDisposed()) { this._isUploading.set(false); }
+    }
+  }
+
   private async _add(uploadResult: UploadResult | null): Promise<void> {
     if (!uploadResult) { return; }
-    const rowIds = await this._docComm.addAttachments(uploadResult.uploadId);
+    this._addIds(await this._docComm.addAttachments(uploadResult.uploadId));
+  }
+
+  private _addIds(rowIds: number[]) {
     if (this.isDisposed()) { return; }
     const len = this._rowIds.get().length;
     if (rowIds.length > 0) {
@@ -320,6 +373,12 @@ function renderContent(att: Attachment | null, readonly: boolean): HTMLElement {
   } else if (att.fileType.startsWith("text/") || att.fileType === "application/json") {
     // Rendering text/html is risky. Things like text/plain and text/csv we could render though,
     // but probably not using object tag (which needs work to look acceptable).
+    return dom("div", ...commonArgs,
+      cssWarning(cssContent.cls(""), renderFileType(att.filename.get(), att.fileIdent),
+        cssDetails(t("Preview not available."))));
+  } else if (att.encrypted && att.fileType !== "application/pdf") {
+    // An encrypted attachment is shown from a blob URL of this page's origin: don't let the
+    // browser interpret it as anything that could run.
     return dom("div", ...commonArgs,
       cssWarning(cssContent.cls(""), renderFileType(att.filename.get(), att.fileIdent),
         cssDetails(t("Preview not available."))));

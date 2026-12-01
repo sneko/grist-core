@@ -6,10 +6,9 @@
  * Encrypting a regular document (beginDocEncryption, commitDocEncryption):
  *  1. The document gets locked (see docLocks.ts): its members are disconnected from it, and can't
  *     open it again until it's done (they're told it's in progress, and it reopens once done).
- *  2. The server returns its content (all tables, as the browser's data engine loads them). The
- *     browser encrypts it with a new document key, and uploads it into a file next to the
- *     document's ("<doc>.encrypting.tmp"), as for any encrypted document. (Documents with
- *     attachments can't be encrypted yet.)
+ *  2. The server returns its content (all tables, as the browser's data engine loads them), and
+ *     its attachments. The browser encrypts them with a new document key, and uploads them into a
+ *     file next to the document's ("<doc>.encrypting.tmp"), as for any encrypted document.
  *  3. Once all is uploaded, the server saves the snapshot of the new document in that file, then
  *     records the document key, and that the document is encrypted, in the home database, then
  *     replaces the document's file with the new one. If interrupted before the home database is
@@ -18,11 +17,11 @@
  *  4. Earlier versions of the document kept by the storage (e.g. S3 versions) are deleted: they
  *     hold its content in clear.
  *
- * Decrypting an encrypted document (beginDocDecryption, commitDocDecryption)
+ * Decrypting an encrypted document (beginDocDecryption, uploadDecryptedFile, commitDocDecryption)
  * goes the same way the other way round: the document is locked (browsers that have it open show
  * it), the browser sends its decrypted content (with access rules replacing private columns, so
- * that members don't get to see values they couldn't read), which the server writes as a regular
- * document in "<doc>.decrypting.tmp"; then the home database is updated (no
+ * that members don't get to see values they couldn't read) and attachments, which the server
+ * writes as a regular document in "<doc>.decrypting.tmp"; then the home database is updated (no
  * longer encrypted, keys dropped), the file replaced, and earlier (encrypted) versions deleted.
  */
 import { ApiError } from "app/common/ApiError";
@@ -55,6 +54,8 @@ import { IDocStorageManager } from "app/server/lib/IDocStorageManager";
 import { GRIST_DOC_SQL } from "app/server/lib/initialDocSql";
 import log from "app/server/lib/log";
 
+import * as crypto from "crypto";
+
 import * as fse from "fs-extra";
 
 /**
@@ -79,6 +80,7 @@ export interface DocEncryptionStart {
   // The document's content (marshalled, compressed {tables}), fetched by parts with
   // fetchConversionData().
   size: number;
+  attachments: { rowId: number, size: number }[];
   // Members of the document (who can be given its key).
   members: Omit<EncryptionMember, "keyIds">[];
   // Columns and tables that access rules hide from some members: they become private to the others.
@@ -121,10 +123,14 @@ export class EncryptionConversion {
       beginDocEncryption: (client: Client, docId: string) => this.beginEncryption(client, docId),
       fetchConversionData: (client: Client, docId: string, offset: number, length: number) =>
         this.fetchData(client, docId, offset, length),
+      fetchConversionFile: (client: Client, docId: string, rowId: number, offset: number, length: number) =>
+        this.fetchFile(client, docId, rowId, offset, length),
       commitDocEncryption: (client: Client, docId: string, keyId: string, wraps: DocKeyRecord[],
         snapshot: PayloadSource, columnKeys?: NewColumnKey[]) =>
         this.commitEncryption(client, docId, keyId, wraps, snapshot, columnKeys),
       beginDocDecryption: (client: Client, docId: string) => this.beginDecryption(client, docId),
+      uploadDecryptedFile: (client: Client, docId: string, ext: string, payload: PayloadSource) =>
+        this.uploadDecryptedFile(client, docId, ext, payload),
       commitDocDecryption: (client: Client, docId: string, baseActionNum: number, tables: PayloadSource) =>
         this.commitDecryption(client, docId, baseActionNum, tables),
       abortDocConversion: (client: Client, docId: string) => this.abort(client, docId),
@@ -163,9 +169,6 @@ export class EncryptionConversion {
       if (open) { await (await open).shutdown(); }
       const activeDoc = await this._docManager.fetchDoc(session, docId);
       await activeDoc.waitForInitialization();
-      if (activeDoc.docData!.getMetaTable("_grist_Attachments").numRecords() > 0) {
-        throw new ApiError("Documents with attachments can't be encrypted yet", 400);
-      }
       const members = await this._relay.getMembers(client, docId);
       const { columnAudiences, droppedRules } = await this._convertAccessRules(activeDoc, client, auth, members);
       const tables = await this._fetchAllTables(activeDoc);
@@ -177,8 +180,10 @@ export class EncryptionConversion {
       this._encrypting.set(docId, { lock, activeDoc, data, staging, stagingPath });
       this._assertStillLocked(docId, lock);
 
+      const attachments = activeDoc.docData!.getMetaTable("_grist_Attachments").getRecords();
       return {
         size: data.length,
+        attachments: attachments.map(a => ({ rowId: a.id, size: a.fileSize })),
         members,
         columnAudiences,
         droppedRules,
@@ -194,6 +199,17 @@ export class EncryptionConversion {
     const state = this._getEncrypting(client, docId);
     checkRange(offset, length);
     return Buffer.from(state.data.subarray(offset, offset + length)).toString("base64");
+  }
+
+  /** Returns part of an attachment of a document being encrypted, with its size. */
+  public async fetchFile(client: Client, docId: string, rowId: number, offset: number,
+    length: number): Promise<{ payload: Base64, size: number }> {
+    const state = this._getEncrypting(client, docId);
+    checkRange(offset, length);
+    const record = state.activeDoc.docData!.getMetaTable("_grist_Attachments").getRecord(rowId);
+    if (!record) { throw new ApiError("Attachment not found", 404); }
+    const data = await state.activeDoc.getAttachmentData(state.lock.session!, record);
+    return { payload: data.subarray(offset, offset + length).toString("base64"), size: data.length };
   }
 
   /**
@@ -279,6 +295,20 @@ export class EncryptionConversion {
       this._relay.unlock(docId, lock);
       throw e;
     }
+  }
+
+  /**
+   * Stores a decrypted attachment of a document being decrypted. Returns its identifier in the
+   * regular document (from its checksum, as for regular attachments).
+   */
+  public async uploadDecryptedFile(client: Client, docId: string, ext: string,
+    payload: PayloadSource): Promise<{ fileIdent: string }> {
+    const state = this._getDecrypting(client, docId);
+    if (typeof ext !== "string" || !/^(\.[A-Za-z0-9_-]{1,20})?$/.test(ext)) { throw new ApiError("Invalid extension", 400); }
+    const data = await this._relay.takePayload(client, docId, payload);
+    const fileIdent = crypto.createHash("sha1").update(data).digest("hex") + ext;
+    await state.staging.attachOrUpdateFile(fileIdent, data, undefined);
+    return { fileIdent };
   }
 
   /**

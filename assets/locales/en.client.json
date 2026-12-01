@@ -3663,7 +3663,8 @@
         "{{count}} member(s) enabled encryption and are waiting for you to accept them._other": "{{count}} members enabled encryption and are waiting for you to accept them.",
         "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.": "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.",
         "An earlier version of this document was restored: it needs reloading.": "An earlier version of this document was restored: it needs reloading.",
-        "To encrypt a document, first enable encryption on your account.": "To encrypt a document, first enable encryption on your account."
+        "To encrypt a document, first enable encryption on your account.": "To encrypt a document, first enable encryption on your account.",
+        "Attachment not found": "Attachment not found"
     },
     "EncryptionUI": {
         "End-to-end encryption": "End-to-end encryption",
@@ -3738,7 +3739,8 @@
         "{{count}} column(s) hidden by access rules are now private columns._other": "{{count}} columns hidden by access rules are now private columns.",
         "{{members}} can't read it until they enable encryption and an owner gives them access.": "{{members}} can't read it until they enable encryption and an owner gives them access.",
         "{{members}} can't read the copy until they enable encryption and an owner gives them access.": "{{members}} can't read the copy until they enable encryption and an owner gives them access.",
-        "{{name}} (copy)": "{{name}} (copy)"
+        "{{name}} (copy)": "{{name}} (copy)",
+        "Converting attachments…": "Converting attachments…"
     },
     "EncryptedAccessRules": {
         "Access rules": "Access rules",
