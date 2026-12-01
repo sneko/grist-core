@@ -12,11 +12,15 @@
  *  - GRIST_ENCRYPTION_MAX_DOC_SIZE_MB: the maximum size of an encrypted document on the server
  *    (its history, snapshots and attachments, all encrypted), for sites whose plan doesn't limit
  *    the size of documents. No limit when unset.
+ *  - GRIST_ENCRYPTION_ASSISTANT: an AI service for the formula assistant of encrypted documents,
+ *    which browsers call directly (with each user's consent), as JSON (see
+ *    EncryptionAssistantConfig), e.g. {"endpoint": "https://ai.example.com/v1/chat/completions",
+ *    "model": "example-large", "provider": "Example AI", "sovereign": true, "auth": "user-key"}.
  *
  * The configuration is checked when the server starts (see FlexServer), so that a mistake is
  * reported then, rather than on each page.
  */
-import { EncryptionClientConfig } from "app/common/gristUrls";
+import { EncryptionAssistantConfig, EncryptionClientConfig } from "app/common/gristUrls";
 import { appSettings } from "app/server/lib/AppSettings";
 import {
   encryptionProviders, isEncryptionProviderKind, ProviderUser,
@@ -24,7 +28,7 @@ import {
 
 const ENV_VARS = [
   "GRIST_ENCRYPTION_FEATURE_ENABLED", "GRIST_ENCRYPTION_PROVIDER", "GRIST_ENCRYPTION_MOCK_KEY",
-  "GRIST_ENCRYPTION_ALLOWED_WIDGETS", "NODE_ENV",
+  "GRIST_ENCRYPTION_ALLOWED_WIDGETS", "GRIST_ENCRYPTION_ASSISTANT", "NODE_ENV",
 ];
 
 let _cached: { key: string, result: EncryptionClientConfig | undefined } | undefined;
@@ -79,6 +83,7 @@ function readEncryptionConfig(): EncryptionClientConfig | undefined {
         `e.g. "https://widgets.example.com/"`);
     }
   }
+  const assistant = readAssistantConfig(section.flag("assistant").readString({ envVar: "GRIST_ENCRYPTION_ASSISTANT" }));
   const known = Object.keys(encryptionProviders).join(", ");
   const kind = section.flag("provider").readString({ envVar: "GRIST_ENCRYPTION_PROVIDER" });
   if (!kind) {
@@ -90,5 +95,31 @@ function readEncryptionConfig(): EncryptionClientConfig | undefined {
   return {
     provider: encryptionProviders[kind].readConfig(section),
     ...(allowedWidgets.length > 0 ? { allowedWidgets } : {}),
+    ...(assistant ? { assistant } : {}),
+  };
+}
+
+function readAssistantConfig(setting: string | undefined): EncryptionAssistantConfig | undefined {
+  if (!setting) { return undefined; }
+  const fail = (why: string) => {
+    throw new Error(`GRIST_ENCRYPTION_ASSISTANT: ${why} (expected JSON like {"endpoint": "https://...", ` +
+      `"model": "...", "provider": "...", "sovereign": true, "auth": "user-key"})`);
+  };
+  let value: any;
+  try {
+    value = JSON.parse(setting);
+  } catch (e) {
+    return fail("invalid JSON");
+  }
+  if (typeof value?.endpoint !== "string" || !/^https:\/\/[^/]+\//.test(value.endpoint)) {
+    fail("endpoint must be an https URL");
+  }
+  if (typeof value.provider !== "string" || !value.provider) { fail("provider must say who runs the service"); }
+  if (typeof value.sovereign !== "boolean") { fail("sovereign must be true or false"); }
+  if (value.auth !== "user-key" && value.auth !== "none") { fail(`auth must be "user-key" or "none"`); }
+  if (value.model !== undefined && typeof value.model !== "string") { fail("model must be a string"); }
+  return {
+    endpoint: value.endpoint, provider: value.provider, sovereign: value.sovereign, auth: value.auth,
+    ...(value.model ? { model: value.model } : {}),
   };
 }

@@ -1033,6 +1033,75 @@ describe("EncryptedDocuments", function() {
       await driver.switchTo().window(ownerWindow);
     });
   });
+
+  // (Last: it restarts the server with an AI service configured, which the outer after() undoes.)
+  describe("formula assistant", function() {
+    const endpoint = "https://ai.example.com/v1/chat/completions";
+
+    before(async function() {
+      process.env.GRIST_ENCRYPTION_ASSISTANT = JSON.stringify({
+        endpoint, model: "example-model", provider: "Example AI", sovereign: false, auth: "user-key",
+      });
+      await server.restart();
+      // (The last sign-in in this browser may be a member's: back to the owner's.)
+      owner = await gu.session().user("user1").teamSite.addLogin();
+    });
+
+    it("calls the AI service from the browser, with the user's consent, sending no values", async function() {
+      await owner.loadDocMenu("/");
+      await driver.findWait(".test-dm-add-new", 2000).click();
+      await driver.findWait(".test-dm-new-encrypted-doc", 2000).click();
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      const docId = (await ownerApi.getDoc((await gu.getCurrentUrlId())!)).id;
+      cleanup.addAfterAll(() => ownerApi.deleteDoc(docId));
+      await gu.getCell({ col: "A", rowNum: 1 }).click();
+      await gu.enterCell("Zoe");
+      await gu.getCell({ col: "B", rowNum: 1 }).click();
+      await gu.enterFormula("$A.upper()");
+
+      // The AI service, as the browser sees it (calls to it are recorded and answered here).
+      await driver.executeScript(`
+        window.testAiRequests = [];
+        const realFetch = window.fetch;
+        window.fetch = (url, init) => {
+          if (url !== ${JSON.stringify(endpoint)}) { return realFetch(url, init); }
+          window.testAiRequests.push({ headers: init.headers, body: JSON.parse(init.body) });
+          return Promise.resolve(new Response(JSON.stringify({ choices: [{ message:
+            { content: "Here:\\n\\u0060\\u0060\\u0060python\\nreturn rec.A.lower()\\n\\u0060\\u0060\\u0060" } }] }),
+            { status: 200 }));
+        };
+      `);
+
+      await gu.getCell({ col: "C", rowNum: 1 }).click();
+      await gu.sendKeys("=");
+      await driver.findWait(".test-formula-editor-use-ai-assistant", 2000).click();
+      await driver.findWait(".test-assistant-input", 2000).click();
+      await gu.sendKeys("lowercase name", Key.ENTER);
+
+      // Agreeing first, told what's sent and who runs the service; then the user's API key.
+      const consent = await driver.findWait(".test-modal-dialog", 2000);
+      assert.match(await consent.getText(), /names of its tables and columns.*doesn't send the values in cells/s);
+      assert.match(await consent.getText(), /run by Example AI/);
+      assert.isTrue(await driver.find(".test-assistant-not-sovereign").isDisplayed());
+      await driver.find(".test-assistant-consent").click();
+      await driver.findWait(".test-assistant-api-key", 2000).sendKeys("user-api-key");
+      await driver.find(".test-assistant-api-key-save").click();
+
+      // The answer's formula is suggested, as with the server's assistant.
+      await driver.findContentWait(".test-assistant-message-ai", /\$A\.lower\(\)/, 5000);
+      const requests: any[] = await driver.executeScript("return window.testAiRequests");
+      assert.lengthOf(requests, 1);
+      assert.equal(requests[0].headers.Authorization, "Bearer user-api-key");
+      assert.equal(requests[0].body.model, "example-model");
+      const sent = JSON.stringify(requests[0].body.messages);
+      assert.include(sent, "class Table1");
+      assert.include(sent, "lowercase name");
+      // Neither values nor formulas of the document.
+      assert.notInclude(sent, "Zoe");
+      assert.notInclude(sent, "upper");
+      await gu.sendKeys(Key.ESCAPE);
+    });
+  });
 });
 
 async function openSharingDialog() {

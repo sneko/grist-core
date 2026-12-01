@@ -21,6 +21,7 @@ import {
 } from "app/client/encryption/DocConversion";
 import { downloadFromDrive, driveFileIdFromUrl } from "app/client/encryption/driveImport";
 import { getKeyVault } from "app/client/encryption/keyVaults";
+import { getLocalAssistance } from "app/client/encryption/localAssistant";
 import { isLockedHere, lockingHere, showLockOverlay } from "app/client/encryption/lockOverlay";
 import { IDocEncryption, KeyGrantResult, WaitingAnswers } from "app/client/encryption/types";
 import { WorkerEngine } from "app/client/encryption/WorkerEngine";
@@ -259,7 +260,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       engine = await startingEngine;
       timings.step("wait for engine (Pyodide, started first)", engine.startTimings);
       cancellation.check();
-      session = new EncryptedDocSession(comm, docId, relay, keyring, engine, openResult);
+      session = new EncryptedDocSession(comm, docId, relay, keyring, engine, openResult, config);
       await session._open(openResult, Boolean(options.canSuggest), step => timings.step(step));
       cancellation.check();
       const openResponse = await session._makeOpenResponse(openResult);
@@ -316,6 +317,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     private _keyring: Keyring,
     private _engine: WorkerEngine,
     private _openResult: EncryptedDocOpenResult,
+    private _config: EncryptionClientConfig,
   ) {
     super();
     this.onDispose(() => {
@@ -401,6 +403,13 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       case "stopBundleUserActions": return doc.stopBundleUserActions();
       case "waitForInitialization": return;
       case "listActiveUserProfiles": return [];
+      case "getAssistance": {
+        const assistant = this._config.assistant;
+        if (!assistant || !args[0] || !("tableId" in args[0].context)) {
+          throw new Error(t("The AI assistant is not available for end-to-end encrypted documents"));
+        }
+        return getLocalAssistance(assistant, doc, args[0]);
+      }
       case "closeDoc": {
         this._localDoc.close();
         await this._relay.close().catch(() => {});

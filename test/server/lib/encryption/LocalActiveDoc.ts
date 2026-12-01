@@ -1689,6 +1689,19 @@ describe("encryption/LocalActiveDoc", function() {
       assert.include((await tableValues(b, "Contacts"))[3].Name, "Tess");
       leave(relay, b);
     });
+
+    it("describes the document's structure for the formula assistant, in the browser", async function() {
+      const prompt = await a.doc.getFormulaPrompt("Contacts", "Upper",
+        { includeAllTables: true, includeLookups: true });
+      assert.include(prompt, "class Contacts:");
+      assert.include(prompt, "Age: float");
+      assert.include(prompt, "def Upper(rec: Contacts) -> str:");
+      // No values in it, nor formulas.
+      assert.notInclude(prompt, "Zoe");
+      assert.notInclude(prompt, "upper()");
+      assert.equal(await a.doc.convertFormulaCompletion("Here:\n```python\nreturn rec.Name.lower()\n```"),
+        "$Name.lower()");
+    });
   });
 
   describe("against a server changing keys", function() {

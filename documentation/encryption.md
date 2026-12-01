@@ -11,6 +11,7 @@ Encrypted documents are end-to-end encrypted: the server stores and relays them,
 | `GRIST_ENCRYPTION_MOCK_KEY` | `mock`: the hardcoded key (64 hex characters; a default is used otherwise). The `mock` provider is a stand-in using it for everyone. **No security at all: for tests and development only**, refused when `NODE_ENV=production` (as in Grist's images). |
 | `GRIST_ENCRYPTION_ALLOWED_WIDGETS` | Comma-separated URL prefixes of custom widgets allowed in encrypted documents (e.g. `https://widgets.example.com/`), besides those Grist serves itself. Widgets see the content of the documents they're in. |
 | `GRIST_ENCRYPTION_MAX_DOC_SIZE_MB` | The maximum size of an encrypted document on the server (its history, snapshots and attachments, all encrypted), for sites whose plan doesn't limit the size of documents. No limit when unset. When the plan sets limits, its data and attachments limits apply together, since the server can't tell them apart. |
+| `GRIST_ENCRYPTION_ASSISTANT` | An AI service for the formula assistant of encrypted documents, which browsers call directly, as JSON: `{"endpoint": "https://…/v1/chat/completions", "model": "…", "provider": "…", "sovereign": true, "auth": "user-key"}` (an OpenAI-compatible endpoint allowing calls from browsers; `auth` is `user-key` for users to give their own API key, kept in their browser, or `none`). No formula assistant in encrypted documents when unset. |
 
 The configuration is checked on startup: mistakes stop the server rather than break pages.
 
@@ -113,6 +114,7 @@ These are done by an owner's browser (the server can't read the documents), lock
 
 - **Imports** of files are parsed in the browser, with the engine's parsers. From Google Drive (when Google is configured), the server only turns the user's authorization into an access token, with which the browser downloads the file: the server never gets it.
 - **Exports** (CSV, TSV, XLSX) are made in the browser.
+- **The formula assistant** (`GRIST_ENCRYPTION_ASSISTANT`): the browser describes the document's structure, as the server does for regular documents (`get_formula_prompt` in the data engine: names of tables and columns, and their types, with the choices of choice columns the user can read; no cell values, no formulas), and calls the AI service directly with it and the conversation, after the user agreed to it for the session, being told what is sent, who runs the service and whether it's sovereign. With `"auth": "user-key"`, each user's own API key is used (kept in their browser), so that nobody spends the instance's credits; with `"none"`, the endpoint must authenticate users otherwise (e.g. a gateway).
 
 ## What members without a column key can do
 
@@ -126,7 +128,7 @@ Formulas they can't compute are "frozen" in their engine, and keep the values co
 
 Anything needing the server to read the data is hidden or refused (the client's REST API object refuses, for these documents, any call sending or fetching their data, whatever the code path):
 
-- REST API data access, webhooks, triggers and automations, the AI assistant, access rules with conditions, public sharing, and forks. The "Access Rules" page explains instead how access works in an encrypted document (keys for reading, roles for changing), lists private tables and columns with the members who can read them (leading to their settings), and the kinds of rules that aren't available (owners are pointed to removing encryption to use them);
+- REST API data access, webhooks, triggers and automations, the document AI assistant (the formula assistant works, see above), access rules with conditions, public sharing, and forks. The "Access Rules" page explains instead how access works in an encrypted document (keys for reading, roles for changing), lists private tables and columns with the members who can read them (leading to their settings), and the kinds of rules that aren't available (owners are pointed to removing encryption to use them);
 - server-side downloads and exports (`.grist`): CSV, TSV and XLSX exports of widgets are made in the browser (XLSX with the data engine's own library);
 - imports through the server: files are imported in the browser instead (CSV, TSV, XLSX, JSON), with the engine's own parsers, including from Google Drive. Other import plugins aren't available.
 - external attachment storage, and the data engine settings;

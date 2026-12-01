@@ -44,8 +44,14 @@ export class FormulaAssistant extends Disposable {
   private _assistantExpanded = this.autoDispose(localStorageBoolObs(
     `u:${this._appModel.currentUser?.id ?? 0};formulaAssistantExpanded`, true));
 
-  /** Is assistant features are enabled */
-  private _assistantEnabled = getGristConfig().assistant?.version === 1;
+  /**
+   * Is assistant features are enabled (for encrypted documents, only if an AI service is configured
+   * for them, which the browser calls: see localAssistant.ts)
+   */
+  private _assistantEnabled = this._gristDoc.docComm.isEncrypted ?
+    Boolean(getGristConfig().encryption?.assistant) :
+    getGristConfig().assistant?.version === 1;
+
   /** Preview column ref */
   private _transformColRef: string;
   /** Preview column id */

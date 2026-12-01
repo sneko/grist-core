@@ -142,6 +142,25 @@ describe("encryption/EncryptionRelay", function() {
       assert.throws(() => getEncryptionClientConfig(), /must be a URL prefix ending with a path/);
     });
 
+    it("reads the AI service browsers may call for encrypted documents", function() {
+      process.env.GRIST_ENCRYPTION_FEATURE_ENABLED = "true";
+      process.env.GRIST_ENCRYPTION_PROVIDER = "mock";
+      process.env.NODE_ENV = "development";
+      const assistant = { endpoint: "https://ai.example.com/v1/chat/completions", model: "m", provider: "Example",
+        sovereign: true, auth: "user-key" as const };
+      process.env.GRIST_ENCRYPTION_ASSISTANT = JSON.stringify(assistant);
+      assert.deepEqual(getEncryptionClientConfig()?.assistant, assistant);
+      for (const [value, error] of [
+        ["{", /invalid JSON/],
+        [JSON.stringify({ ...assistant, endpoint: "http://ai.example.com/" }), /https URL/],
+        [JSON.stringify({ ...assistant, sovereign: "yes" }), /sovereign/],
+        [JSON.stringify({ ...assistant, auth: "server-key" }), /auth must be/],
+      ] as const) {
+        process.env.GRIST_ENCRYPTION_ASSISTANT = value;
+        assert.throws(() => getEncryptionClientConfig(), error);
+      }
+    });
+
     it("refuses the stand-in in production", function() {
       process.env.GRIST_ENCRYPTION_FEATURE_ENABLED = "true";
       process.env.GRIST_ENCRYPTION_PROVIDER = "mock";

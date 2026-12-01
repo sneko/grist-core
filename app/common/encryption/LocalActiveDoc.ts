@@ -484,6 +484,18 @@ export class LocalActiveDoc {
       this._engine.call("autocomplete", txt, tableId, columnId, rowId, this._options.engineUser));
   }
 
+  /** The description of the document's structure given to an AI assistant, for a formula. */
+  public async getFormulaPrompt(tableId: string, colId: string,
+    options: { includeAllTables: boolean, includeLookups: boolean }): Promise<string> {
+    return this._exclusive(() => this._engine.call("get_formula_prompt", tableId, colId,
+      options.includeAllTables, options.includeLookups));
+  }
+
+  /** The formula an AI assistant's answer suggests (empty if none). */
+  public async convertFormulaCompletion(completion: string): Promise<string> {
+    return this._exclusive(() => this._engine.call("convert_formula_completion", completion));
+  }
+
   /** Returns the Python code generated for the document's formulas (for the "Code view" page). */
   public async fetchPythonCode(): Promise<string> {
     return this._exclusive(() => this._engine.call("fetch_table_schema"));

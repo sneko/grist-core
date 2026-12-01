@@ -3675,7 +3675,8 @@
         "To encrypt a document, first enable encryption on your account.": "To encrypt a document, first enable encryption on your account.",
         "Attachment not found": "Attachment not found",
         "This is not a link to a Google Drive file": "This is not a link to a Google Drive file",
-        "Only members who can read the columns this form fills can publish it": "Only members who can read the columns this form fills can publish it"
+        "Only members who can read the columns this form fills can publish it": "Only members who can read the columns this form fills can publish it",
+        "The AI assistant is not available for end-to-end encrypted documents": "The AI assistant is not available for end-to-end encrypted documents"
     },
     "EncryptionUI": {
         "End-to-end encryption": "End-to-end encryption",
@@ -3812,5 +3813,27 @@
         "{{name}} is encrypting this document end to end. It will open again as soon as it's done.": "{{name}} is encrypting this document end to end. It will open again as soon as it's done.",
         "{{name}} is removing encryption from this document. It will open again as soon as it's done.": "{{name}} is removing encryption from this document. It will open again as soon as it's done.",
         "{{name}} is restoring an earlier version of this document. It will open again as soon as it's done.": "{{name}} is restoring an earlier version of this document. It will open again as soon as it's done."
+    },
+    "localAssistant": {
+        "API key": "API key",
+        "API key for {{provider}}": "API key for {{provider}}",
+        "Cancel": "Cancel",
+        "I agree": "I agree",
+        "It doesn't send the values in cells, nor the document's formulas. The service is run by {{provider}}.": "It doesn't send the values in cells, nor the document's formulas. The service is run by {{provider}}.",
+        "It's NOT a sovereign service: your data may be subject to foreign laws.": "It's NOT a sovereign service: your data may be subject to foreign laws.",
+        "It's a sovereign service.": "It's a sovereign service.",
+        "Save": "Save",
+        "Send this document's structure to an AI service?": "Send this document's structure to an AI service?",
+        "The AI assistant needs an API key": "The AI assistant needs an API key",
+        "The AI assistant needs your agreement to be used": "The AI assistant needs your agreement to be used",
+        "The AI assistant uses your own API key for this service. It's kept in this browser only (Grist's server never sees it).": "The AI assistant uses your own API key for this service. It's kept in this browser only (Grist's server never sees it).",
+        "The AI service refused the request: check your API key": "The AI service refused the request: check your API key",
+        "The AI service returned an error ({{status}})": "The AI service returned an error ({{status}})",
+        "The AI service returned an error ({{status}}): {{message}}": "The AI service returned an error ({{status}}): {{message}}",
+        "The AI service returned an invalid answer": "The AI service returned an invalid answer",
+        "This document is end-to-end encrypted. To help you with formulas, the assistant sends, from your browser:": "This document is end-to-end encrypted. To help you with formulas, the assistant sends, from your browser:",
+        "You'll be asked again in your next session.": "You'll be asked again in your next session.",
+        "the structure of the document: names of its tables and columns, and their types (including the choices of choice columns);": "the structure of the document: names of its tables and columns, and their types (including the choices of choice columns);",
+        "what you ask the assistant.": "what you ask the assistant."
     }
 }
