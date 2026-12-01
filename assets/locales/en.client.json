@@ -3729,6 +3729,8 @@
         "Who has access to this column": "Who has access to this column",
         "Who has access to this table": "Who has access to this table",
         "{{members}} haven't enabled encryption on their account yet: give them access again once they have.": "{{members}} haven't enabled encryption on their account yet: give them access again once they have.",
+        "{{members}} haven't enabled encryption on their account yet: they'll be able to open the document once they have, and an owner accepts them in the sharing dialog._one": "{{members}} hasn't enabled encryption on their account yet: they'll be able to open the document once they have, and an owner accepts them in the sharing dialog.",
+        "{{members}} haven't enabled encryption on their account yet: they'll be able to open the document once they have, and an owner accepts them in the sharing dialog._other": "{{members}} haven't enabled encryption on their account yet: they'll be able to open the document once they have, and an owner accepts them in the sharing dialog.",
         "{{name}} (you)": "{{name}} (you)",
         "As template (structure only, without data)": "As template (structure only, without data)",
         "Copying the document": "Copying the document",

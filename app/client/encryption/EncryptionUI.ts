@@ -280,13 +280,20 @@ export function watchAccountEncryption(owner: MultiHolder, encryptionUserId: str
   };
 }
 
-/** Tells who got access to keys, and who couldn't (members who haven't enabled encryption). */
-export function reportKeyGrant(result: KeyGrantResult) {
+/**
+ * Tells who got access to keys, and who couldn't (members who haven't enabled encryption).
+ * `addedAsMembers`: they were added to the document (in the sharing dialog), so they wait for an
+ * owner to accept them once they enable encryption, rather than having to be given access again.
+ */
+export function reportKeyGrant(result: KeyGrantResult, options: { addedAsMembers?: boolean } = {}) {
   if (result.granted.length > 0) {
     reportSuccess(t("Gave access to {{count}} member(s).", { count: result.granted.length }));
   }
   if (result.notReady.length > 0) {
-    reportWarning(t(`{{members}} haven't enabled encryption on their account yet: give them access again once they have.`, { members: result.notReady.map(m => m.name || m.email).join(", ") }));
+    const members = result.notReady.map(m => m.name || m.email).join(", ");
+    reportWarning(options.addedAsMembers ?
+      t(`{{members}} haven't enabled encryption on their account yet: they'll be able to open the document once they have, and an owner accepts them in the sharing dialog.`, { members, count: result.notReady.length }) :
+      t(`{{members}} haven't enabled encryption on their account yet: give them access again once they have.`, { members }));
   }
 }
 

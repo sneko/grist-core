@@ -478,7 +478,8 @@ async function manageUsers(doc: DocInfo, docPageModel: DocPageModel) {
       const encryption = docPageModel.gristDoc.get()?.docComm.encryption;
       const known = await membersAtOpen;
       if (encryption?.isOwner && known) {
-        encryption.grantPendingKeys(new Set(known.map(m => m.userId))).then(reportKeyGrant).catch(reportError);
+        encryption.grantPendingKeys(new Set(known.map(m => m.userId)))
+          .then(result => reportKeyGrant(result, { addedAsMembers: true })).catch(reportError);
       }
     },
     reload: () => api.getDocAccess(doc.id),
