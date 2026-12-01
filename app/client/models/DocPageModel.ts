@@ -1,6 +1,7 @@
 import { GristDoc, GristDocImpl } from "app/client/components/GristDoc";
 import { IUndoState } from "app/client/components/UndoStack";
 import { UnsavedChange } from "app/client/components/UnsavedChanges";
+import { waitForUnlock } from "app/client/encryption/lockOverlay";
 import { loadEncryption, loadGristDoc } from "app/client/lib/imports";
 import { makeT } from "app/client/lib/localization";
 import { logTelemetryEvent } from "app/client/lib/telemetry";
@@ -19,13 +20,14 @@ import { bigBasicButton } from "app/client/ui2018/buttons";
 import { testId } from "app/client/ui2018/cssVars";
 import { menu, menuDivider, menuIcon, menuItem, menuItemSubmenu, menuText } from "app/client/ui2018/menus";
 import { confirmModal } from "app/client/ui2018/modals";
+import { ApiError } from "app/common/ApiError";
 import { mapGetOrSet, MapWithTTL } from "app/common/AsyncCreate";
 import { AsyncFlow, CancelledError, FlowRunner } from "app/common/AsyncFlow";
 import { delay } from "app/common/delay";
 import { OpenDocMode, OpenDocOptions, OpenLocalDocResult, UserOverride } from "app/common/DocListAPI";
 import { createEmptyDocStateComparison } from "app/common/DocState";
 import { FilteredDocUsageSummary } from "app/common/DocUsage";
-import { isEncryptedDoc } from "app/common/encryption/EncryptionTypes";
+import { DocLockInfo, isEncryptedDoc } from "app/common/encryption/EncryptionTypes";
 import { Features, mergedFeatures, Product } from "app/common/Features";
 import {
   buildUrlId,
@@ -438,6 +440,13 @@ contact the document owners to attempt a document recovery. [{{error}}]", { erro
     if (err instanceof CancelledError) {
       // This means that we started loading a new doc before the previous one finished loading.
       console.log("DocPageModel _openDoc cancelled", err.cause ?? "");
+      return;
+    }
+    const docLock = (err as ApiError).details?.code === "DocLocked" && (err as ApiError).details?.docLock;
+    const docId = this.currentDocId.get();
+    if (docLock && docId) {
+      // Someone is changing the document as a whole (e.g. encrypting it): wait for them.
+      waitForUnlock(this._appObj.comm, docId, docLock as DocLockInfo);
       return;
     }
     // Expected errors (e.g. Access Denied) produce a separate error page. For unexpected errors,

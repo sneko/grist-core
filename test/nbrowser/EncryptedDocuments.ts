@@ -158,12 +158,13 @@ describe("EncryptedDocuments", function() {
       // how access works (see "explains access on the Access Rules page").
       assert.isFalse(await driver.find(".test-tools-automations").isPresent());
       assert.isFalse(await driver.find(".test-tools-access-rules-trigger").isPresent());
-      // Sharing: no server-side copies nor downloads.
+      // Sharing: no server-side copies nor downloads, but copies made by the browser.
       await driver.find(".test-tb-share").click();
       const menu = await driver.findWait(".grist-floating-menu", 2000).getText();
       for (const option of ["Work on a copy", "Download document", "Export as..."]) {
         assert.notInclude(menu, option);
       }
+      assert.include(menu, "Duplicate document");
       await driver.sendKeys(Key.ESCAPE);
       // Public access can't be turned on.
       await assert.isRejected(ownerApi.updateDocPermissions(docId, { users: { "everyone@getgrist.com": "viewers" } }),
@@ -497,6 +498,7 @@ describe("EncryptedDocuments", function() {
       assert.match(await driver.find(".test-acl-encrypted").getText(), /server can't read its data/);
       await driver.findContentWait(".test-acl-encrypted-target", /^Payroll$/, 5000);
       assert.lengthOf(await driver.findAll(".test-acl-encrypted-no-access"), 2);
+      assert.isFalse(await driver.find(".test-acl-encrypted-settings").isPresent());
 
       // Owners also see the members who can read, and get to the settings.
       await switchTo(ownerWindow);
@@ -507,6 +509,8 @@ describe("EncryptedDocuments", function() {
         assert.deepEqual((await driver.findAll(".test-acl-encrypted-member", e => e.getText())).sort(),
           ["Chimpy (you)", "Chimpy (you)", "Support", "Support", editor.name].sort());
       }, 5000);
+      // (Rules that aren't available: owners can remove encryption to use them.)
+      assert.isTrue(await driver.find(".test-acl-encrypted-settings").isPresent());
       // Members are managed from the sharing dialog, which the page opens.
       await driver.find(".test-acl-encrypted-manage-users").click();
       await driver.findWait(".test-um-members", 5000);
@@ -637,6 +641,132 @@ describe("EncryptedDocuments", function() {
       await driver.find(".test-modal-cancel").click();
     });
   });
+
+  describe("whole documents", function() {
+    let docId: string;
+    let copyId: string;
+
+    /** Waits for the page to reload and show the document (encrypted or not) with the given values in column A. */
+    async function waitForValues(values: string[]) {
+      await gu.waitToPass(async () => {
+        await gu.openPage("Table1");
+        assert.deepEqual(await gu.getVisibleGridCells({
+          section: "TABLE1", cols: ["A"], rowNums: values.map((_, i) => i + 1),
+        }), values);
+      }, ENGINE_LOAD_MS);
+    }
+
+    before(async function() {
+      // (Earlier tests signed in other members: sign in again, for real.)
+      owner = await gu.session().user("user1").teamSite.login({});
+      const ws = (await ownerApi.getOrgWorkspaces("current"))[0].id;
+      docId = await ownerApi.newDoc({ name: "To encrypt" }, ws);
+      cleanup.addAfterAll(() => ownerApi.deleteDoc(docId));
+      await ownerApi.getDocAPI(docId).addRows("Table1", { A: ["alpha", "beta"], B: ["secret1", "secret2"] });
+      // An access rule hides B from a member.
+      const member = gu.translateUser("user3");
+      await ownerApi.updateDocPermissions(docId, { users: { [member.email]: "viewers" } });
+      await ownerApi.getDocAPI(docId).applyUserActions([
+        ["AddRecord", "_grist_ACLResources", -1, { tableId: "Table1", colIds: "B" }],
+        ["AddRecord", "_grist_ACLRules", null, { resource: -1, rulePos: 1,
+          aclFormula: `user.Email == '${member.email}'`, permissionsText: "-R" }],
+      ]);
+    });
+
+    it("encrypts a regular document, from its settings", async function() {
+      await owner.loadDoc(`/doc/${docId}`);
+      await driver.find(".test-tools-settings").click();
+      await driver.findWait(".test-encryption-encrypt", 5000).click();
+      await driver.findWait(".test-modal-confirm", 2000).click();
+      // Once done, it says what became of the access rule.
+      await driver.findContentWait(".test-modal-dialog", /1 column hidden by access rules is now a private column/, 30000);
+      assert.deepEqual((await ownerApi.getDoc(docId)).options?.encryption, { version: 1 });
+      await driver.find(".test-encryption-summary-ok").click();
+      await gu.waitToPass(async () => {
+        assert.isTrue(await driver.find(".test-encrypted-tag").isDisplayed());
+      }, ENGINE_LOAD_MS);
+      await waitForValues(["alpha", "beta"]);
+      assert.notInclude(await allStoredText(docId), "alpha");
+      await assert.isRejected(ownerApi.getDocAPI(docId).getRows("Table1"), /end-to-end encrypted/);
+      // The column hidden by the rule is private, sealed even under the document key.
+      assert.isTrue(await gu.getColumnHeader({ col: "B" }).find(".test-column-private-marker").isPresent());
+      assert.deepEqual(await gu.getVisibleGridCells({ section: "TABLE1", cols: ["B"], rowNums: [1, 2] }),
+        ["secret1", "secret2"]);
+      assert.notInclude(await readableWithDocKeys(docId), "secret1");
+    });
+
+    it("duplicates an encrypted document, in the browser", async function() {
+      await driver.find(".test-tb-share").click();
+      await driver.findWait(".test-encrypted-copy", 2000).click();
+      const name = await driver.findWait(".test-encrypted-copy-name", 2000);
+      await name.doClear();
+      await name.sendKeys("Encrypted copy");
+      await driver.find(".test-modal-confirm").click();
+      await gu.waitToPass(async () => {
+        const id = (await ownerApi.getDoc((await gu.getCurrentUrlId())!)).id;
+        assert.notEqual(id, docId);
+        copyId = id;
+      }, 30000);
+      cleanup.addAfterAll(() => ownerApi.deleteDoc(copyId));
+      await waitForValues(["alpha", "beta"]);
+      // Private columns stay private.
+      assert.isTrue(await gu.getColumnHeader({ col: "B" }).find(".test-column-private-marker").isPresent());
+      assert.deepEqual(await gu.getVisibleGridCells({ section: "TABLE1", cols: ["B"], rowNums: [1, 2] }),
+        ["secret1", "secret2"]);
+      assert.notInclude(await readableWithDocKeys(copyId), "secret1");
+      const copy = await ownerApi.getDoc(copyId);
+      assert.equal(copy.name, "Encrypted copy");
+      assert.deepEqual(copy.options?.encryption, { version: 1 });
+      assert.notInclude(await allStoredText(copyId), "alpha");
+    });
+
+    it("restores earlier versions", async function() {
+      await owner.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await gu.openPage("Table1");
+      await gu.getCell({ col: "A", rowNum: 1 }).click();
+      await gu.enterCell("gamma");
+      await gu.waitForServer();
+      // Removing a member who could read it replaces keys on the next edit, which saves a version
+      // under the new keys.
+      await ownerApi.updateDocPermissions(docId, { users: { [gu.translateUser("user3").email]: null } });
+      await listMembers();
+      await gu.getCell({ col: "A", rowNum: 1 }).click();
+      await gu.enterCell("delta");
+      await gu.waitForServer();
+
+      await driver.find(".test-tools-log").click();
+      await driver.findContentWait(".test-doc-history-tabs .test-select-button", /Snapshots/, 2000).click();
+      await gu.waitToPass(async () => {
+        assert.lengthOf(await driver.findAll(".test-encrypted-snapshot"), 2);
+      }, 5000);
+      // The oldest one is the encrypted document as first saved.
+      const snapshots = await driver.findAll(".test-encrypted-snapshot");
+      await snapshots[1].find(".test-encrypted-snapshot-restore").click();
+      await driver.findWait(".test-modal-confirm", 2000).click();
+      await waitForValues(["alpha", "beta"]);
+    });
+
+    it("makes an encrypted document regular again", async function() {
+      // (Document history was left open in the right panel.)
+      if (await driver.find(".test-right-tool-close").isPresent()) {
+        await driver.find(".test-right-tool-close").click();
+      }
+      await driver.find(".test-tools-settings").click();
+      for (const close of await driver.findAll(".test-notifier-toast-close")) { await close.click(); }
+      await driver.findWait(".test-encryption-decrypt", 5000).click();
+      await driver.findWait(".test-modal-confirm", 2000).click();
+      await gu.waitToPass(async () => {
+        assert.isNull((await ownerApi.getDoc(docId)).options?.encryption ?? null);
+      }, 30000);
+      assert.deepEqual((await ownerApi.getDocAPI(docId).getRows("Table1")).A, ["alpha", "beta"]);
+      // It reopens as a regular document.
+      await gu.waitToPass(async () => {
+        assert.isTrue(await driver.find(".test-encryption-encrypt").isDisplayed());
+      }, 20000);
+      assert.isFalse(await driver.find(".test-encrypted-tag").isPresent());
+    });
+  });
 });
 
 async function openSharingDialog() {
@@ -655,4 +785,14 @@ async function acceptAllInSharingDialog() {
     }, 10000);
   }
   await driver.find(".test-um-cancel").click();
+}
+
+// Lists members, which takes keys away from those who lost access (as the sharing dialog does).
+async function listMembers() {
+  const result = await driver.executeAsyncScript(`
+    const done = arguments[arguments.length - 1];
+    window.gristDocPageModel.gristDoc.get().docComm.encryption.listMembers()
+      .then(() => done({})).catch(e => done({ error: String(e) }));
+  `) as any;
+  assert.isUndefined(result.error);
 }

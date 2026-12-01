@@ -13,7 +13,10 @@
  *    and public again: the server keeps track of which columns are private (ScopeBinding), as
  *    members could otherwise change it in the document;
  *  - beginEncryptedUpload, appendEncryptedUpload and fetchEncryptedSnapshot move snapshots too
- *    big for a single message, by parts.
+ *    big for a single message, by parts;
+ *  - listEncryptedSnapshots, getEncryptedSnapshot and restoreEncryptedSnapshot bring back an
+ *    earlier version of the document, which lockEncryptedDoc keeps others from changing meanwhile
+ *    (see docLocks.ts, also used to convert documents, see EncryptionConversion.ts).
  *
  * Access is checked on every call, against the document's regular permissions: viewers can read,
  * editors holding the document key can also write. Keys can only be given out by owners holding
@@ -23,9 +26,9 @@
 import { ApiError } from "app/common/ApiError";
 import { CommEncryptionMessage } from "app/common/CommTypes";
 import {
-  Base64, DOC_SCOPE, DocKeyRecord, EncryptedActionRecord, EncryptedDocOpenResult, EncryptedPushResult,
-  EncryptionKeysResult, EncryptionMember, isColumnScope, isEncryptedDoc, isValidTarget, NewKeyRequest,
-  targetTableRef,
+  Base64, DOC_SCOPE, DocKeyRecord, DocLockInfo, EncryptedActionRecord, EncryptedDocOpenResult,
+  EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult, EncryptionMember,
+  isColumnScope, isEncryptedDoc, isValidTarget, NewKeyRequest, targetTableRef,
 } from "app/common/encryption/EncryptionTypes";
 import { Features } from "app/common/Features";
 import { ANONYMOUS_USER_EMAIL, EVERYONE_EMAIL, getRealAccess } from "app/common/UserAPI";
@@ -34,6 +37,7 @@ import { HomeDBManager } from "app/gen-server/lib/homedb/HomeDBManager";
 import { Client } from "app/server/lib/Client";
 import { Comm } from "app/server/lib/Comm";
 import { DocAuthorizer, DocAuthorizerImpl } from "app/server/lib/DocAuthorizer";
+import { DocLock, docLockedError, getDocLock, lockDoc, unlockDoc } from "app/server/lib/encryption/docLocks";
 import {
   EncryptedDocFile, EncryptedDocStorage, MAX_INLINE_BYTES, PayloadSource,
 } from "app/server/lib/encryption/EncryptedDocStorage";
@@ -45,12 +49,27 @@ import log from "app/server/lib/log";
 
 import { In } from "typeorm";
 
+import type { EncryptionConversion } from "app/server/lib/encryption/EncryptionConversion";
+
 // Base64 of a change, or of a part of a snapshot, can't be bigger than this (the websocket
 // limit is 100MB). Bigger snapshots go by parts (see beginEncryptedUpload).
 const MAX_PAYLOAD_LENGTH = 90e6;
 const MAX_KEY_LENGTH = 64 * 1024;
 
 type Role = "viewers" | "editors" | "owners";
+
+/** What initializeEncryptedDoc takes. */
+export interface EncryptedDocInit {
+  docKey: { keyId: string, wraps: DocKeyRecord[] };
+  columnKeys?: { scope: string, keyId: string, colRef?: number, wraps: DocKeyRecord[] }[];
+  snapshot: PayloadSource;
+}
+
+export const Deps = {
+  // Locks of documents (e.g. while converting them) are released if their holder stops renewing
+  // them (they do it regularly) for this long, e.g. if their browser got closed.
+  lockExpiryMs: 60 * 1000,
+};
 
 interface Subscription {
   auth: DocAuthorizer;
@@ -62,6 +81,8 @@ class Refused extends Error {
 }
 
 export class EncryptionRelay {
+  // Set when documents can be converted to and from encryption (see EncryptionConversion.ts).
+  public conversions?: EncryptionConversion;
   private _keys: EncryptionStore;
   private _storage: EncryptedDocStorage;
   // For each docId, the clients that have it open.
@@ -96,8 +117,21 @@ export class EncryptionRelay {
         this.revokeKeys(client, docId, userIds, scope),
       requestKeyRotation: (client: Client, docId: string, scope: string) =>
         this.requestRotation(client, docId, scope),
+      initializeEncryptedDoc: (client: Client, docId: string, init: EncryptedDocInit) =>
+        this.initializeDoc(client, docId, init),
       releaseEncryptionScope: (client: Client, docId: string, scope: string, baseActionNum: number,
         record?: Base64) => this.releaseScope(client, docId, scope, baseActionNum, record),
+      listEncryptedSnapshots: (client: Client, docId: string) => this.listSnapshots(client, docId),
+      getEncryptedSnapshot: (client: Client, docId: string, actionNum: number) =>
+        this.getSnapshot(client, docId, actionNum),
+      restoreEncryptedSnapshot: (client: Client, docId: string, baseActionNum: number, keyId: string,
+        payload: PayloadSource) => this.restoreSnapshot(client, docId, baseActionNum, keyId, payload),
+      lockEncryptedDoc: (client: Client, docId: string, reason: DocLockInfo["reason"]) =>
+        this.lockDoc(client, docId, reason),
+      unlockEncryptedDoc: (client: Client, docId: string) => this.unlockDoc(client, docId),
+      getDocLock: (client: Client, docId: string) => this.getLock(client, docId),
+      getEncryptionIdentity: (client: Client) => this.getIdentity(client),
+      renewDocLock: (client: Client, docId: string) => this.renewLock(client, docId),
       beginEncryptedUpload: (client: Client, docId: string) => this.beginUpload(client, docId),
       appendEncryptedUpload: (client: Client, docId: string, uploadId: string, seq: number, chunk: Base64) =>
         this.appendUpload(client, docId, uploadId, seq, chunk),
@@ -165,6 +199,7 @@ export class EncryptionRelay {
     checkPayload(payload);
     baseActionNum = checkActionNum(baseActionNum);
     const userId = this._requireUserId(client);
+    this._assertUnlocked(client, docId);
     // Changes must use the current document key: after a key change, changes made with the
     // previous one are refused, and their author catches up (getting the new key) and retries.
     const docKey = await this._keys.getCurrentKey(docId, DOC_SCOPE);
@@ -197,6 +232,7 @@ export class EncryptionRelay {
     if (compact && auth.getCachedAuth().access !== "owners") {
       throw new ApiError("Only owners can drop the history of a document", 403);
     }
+    this._assertUnlocked(client, docId);
     const docKey = await this._keys.getCurrentKey(docId, DOC_SCOPE);
     if (docKey?.keyId !== keyId) {
       throw new ApiError("Snapshots must use the current document key", 409);
@@ -219,6 +255,8 @@ export class EncryptionRelay {
 
   /** Starts an upload of a snapshot or file too big for a single message. Returns its id. */
   public async beginUpload(client: Client, docId: string): Promise<string> {
+    const staging = this.conversions?.getStagingFile(client, docId);
+    if (staging) { return staging.beginUpload(); }
     await this._authorize(client, docId, "editors");
     this._requireUserId(client);
     return this._storage.withDoc(docId, { write: true }, file => file.beginUpload());
@@ -230,6 +268,11 @@ export class EncryptionRelay {
     checkUploadId(uploadId);
     seq = checkActionNum(seq);
     checkPayload(chunk);
+    const staging = this.conversions?.getStagingFile(client, docId);
+    if (staging) {
+      await staging.appendUpload(uploadId, seq, chunk, client.authSession.userId ?? null);
+      return;
+    }
     const auth = await this._authorize(client, docId, "editors");
     const userId = this._requireUserId(client);
     await this._storage.withDoc(docId, { write: true }, async (file) => {
@@ -298,6 +341,7 @@ export class EncryptionRelay {
       throw new ApiError("A new key must include a copy for its creator", 400);
     }
     const isOwner = auth.getCachedAuth().access === "owners";
+    this._assertUnlocked(client, docId);
     if (request.snapshot !== undefined) {
       checkPayloadSource(request.snapshot);
       if (request.compact && !isOwner) {
@@ -385,6 +429,49 @@ export class EncryptionRelay {
   }
 
   /**
+   * Sets up a new encrypted document in one step (e.g. a copy of another one), by an owner: its
+   * document key, keys of its private columns, and its initial snapshot. All of it, or nothing.
+   */
+  public async initializeDoc(client: Client, docId: string, init: EncryptedDocInit): Promise<void> {
+    const auth = await this._authorize(client, docId, "owners");
+    const callerId = this._requireUserId(client);
+    const keys = [{ scope: DOC_SCOPE, ...init?.docKey }, ...(Array.isArray(init?.columnKeys) ? init.columnKeys : [])];
+    const colRefs = new Set<number>();
+    for (const key of keys) {
+      const isDoc = key.scope === DOC_SCOPE;
+      if (typeof key.scope !== "string" || (!isDoc && !/^column:[a-z0-9]{1,64}$/.test(key.scope)) ||
+        typeof key.keyId !== "string" || !key.keyId.startsWith(`${key.scope}~`) || key.keyId.length > 200 ||
+        (!isDoc && (!isValidTarget(key.colRef) || colRefs.has(key.colRef)))) {
+        throw new ApiError("Invalid key", 400);
+      }
+      if (!isDoc) { colRefs.add(key.colRef!); }
+      key.wraps = (Array.isArray(key.wraps) ? key.wraps : []).map(w => ({ ...w, keyId: key.keyId }));
+      checkWraps(key.wraps, { withKeyId: true });
+      if (!key.wraps.some(w => w.userId === callerId)) {
+        throw new ApiError("A new key must include a copy for its creator", 400);
+      }
+      await this._checkMembers(client, docId, key.wraps.map(w => w.userId));
+    }
+    checkPayloadSource(init.snapshot);
+    await this._storage.withDoc(docId, { write: true }, file => file.transaction(async () => {
+      if (await file.hasSnapshot() || await this._keys.hasAnyKey(docId)) {
+        throw new ApiError("Encrypted document is already initialized", 409);
+      }
+      await this._checkSize(auth, file, typeof init.snapshot === "string" ? init.snapshot.length : 0);
+      await file.saveSnapshot(0, init.docKey.keyId, init.snapshot, callerId);
+      await this._dbManager.connection.transaction(async (manager) => {
+        for (const key of keys) {
+          await this._keys.addKey(manager, docId, key.scope, key.keyId, key.wraps, callerId, 0);
+          if (key.scope !== DOC_SCOPE) {
+            await this._keys.bindScope(manager, docId, key.scope, key.colRef!, 0, callerId);
+          }
+        }
+      });
+    }));
+    this._broadcast(docId, null, { type: "encryptedDocKeys", data: { docId } });
+  }
+
+  /**
    * Makes a private column public again (by an owner holding its key). Recorded in the history
    * like a key change, after baseActionNum if that's still the latest change. Its keys stay, to
    * read older content.
@@ -403,6 +490,7 @@ export class EncryptionRelay {
     if (!current || !(await this._keys.getWraps(docId, { userId: callerId, keyIds: [current.keyId] })).length) {
       throw new ApiError("Only members holding a column's key can make it public", 403);
     }
+    this._assertUnlocked(client, docId);
     let action: EncryptedActionRecord;
     try {
       // As for createKey(): recorded in the history first, committed once recorded in the home
@@ -445,6 +533,183 @@ export class EncryptionRelay {
     await this._authorize(client, docId, "owners");
     await this._keys.requestRotation(docId, scope);
     this._broadcast(docId, null, { type: "encryptedDocKeys", data: { docId } });
+  }
+
+  /** The snapshots the server keeps of the document (that it can be restored to). */
+  public async listSnapshots(client: Client, docId: string): Promise<EncryptedSnapshotInfo[]> {
+    await this._authorize(client, docId, "viewers");
+    return this._storage.withDoc(docId, { write: false }, file => file.listSnapshots());
+  }
+
+  /** A snapshot kept by the server (its payload may need fetching by parts, see fetchSnapshot()). */
+  public async getSnapshot(client: Client, docId: string, actionNum: number): Promise<EncryptedSnapshotRecord> {
+    await this._authorize(client, docId, "viewers");
+    actionNum = checkActionNum(actionNum);
+    const snapshot = await this._storage.withDoc(docId, { write: false }, file => file.getSnapshot(actionNum));
+    if (!snapshot) { throw new ApiError("Snapshot not found: the document may have changed, please reload it", 404); }
+    return snapshot;
+  }
+
+  /**
+   * Replaces the content of the document (by an owner holding its key, typically with an earlier
+   * version of it, re-encrypted with the current keys): records a "restore" entry in the history
+   * after baseActionNum (if that's still the latest one), with the new content saved as its
+   * snapshot. Browsers reload the document when they get to it.
+   */
+  public async restoreSnapshot(client: Client, docId: string, baseActionNum: number, keyId: string,
+    payload: PayloadSource): Promise<EncryptedPushResult> {
+    const auth = await this._authorize(client, docId, "owners");
+    checkPayloadSource(payload);
+    baseActionNum = checkActionNum(baseActionNum);
+    const userId = this._requireUserId(client);
+    this._assertUnlocked(client, docId);
+    const docKey = await this._keys.getCurrentKey(docId, DOC_SCOPE);
+    if (docKey?.keyId !== keyId) {
+      throw new ApiError("Snapshots must use the current document key", 409);
+    }
+    await this._requireHolder(docId, userId, keyId);
+    const result = await this._storage.withDoc(docId, { write: true }, file => file.transaction(async () => {
+      await this._checkSize(auth, file, typeof payload === "string" ? payload.length : 0);
+      const res = await file.appendAction(baseActionNum, { kind: "restore", keyId, payload: "", userId });
+      if (!res.accepted) {
+        await file.dropUpload(payload);
+        return res;
+      }
+      await file.saveSnapshot(res.action.actionNum, keyId, payload, userId);
+      return res;
+    }));
+    if (!result.accepted) { return result; }
+    this._broadcast(docId, client, { type: "encryptedDocAction", data: { docId, action: result.action } });
+    return { accepted: true, actionNum: result.action.actionNum, timeMs: result.action.timeMs };
+  }
+
+  /**
+   * Locks the document for a while (e.g. while an owner restores an earlier version of it): others
+   * can't change it meanwhile, and see that it's in progress, until unlockDoc() (or until the
+   * owner disconnects).
+   */
+  public async lockDoc(client: Client, docId: string, reason: DocLockInfo["reason"]): Promise<void> {
+    await this._authorize(client, docId, "owners");
+    this._requireUserId(client);
+    if (reason !== "restoring" && reason !== "decrypting") { throw new ApiError("Invalid reason", 400); }
+    this.lock(client, docId, reason);
+  }
+
+  /**
+   * How the signed-in user is known to the encryption provider (see encryptionProviders.ts), e.g. to check
+   * they set up their keys before encrypting a document.
+   */
+  public async getIdentity(client: Client): Promise<{ userId: number, vaultUserId: string | null }> {
+    const userId = this._requireUserId(client);
+    const user = await this._dbManager.getUser(userId);
+    return { userId, vaultUserId: encryptionUserIdFor(user) };
+  }
+
+  /** Whether a document (encrypted or not) is locked, e.g. being converted to or from encryption. */
+  public async getLock(client: Client, docId: string): Promise<DocLockInfo | null> {
+    const auth = new DocAuthorizerImpl({
+      dbManager: this._dbManager, urlId: docId, openMode: "default", authSession: client.authSession,
+    });
+    await auth.assertAccess("viewers");
+    const lock = getDocLock(auth.getCachedAuth().docId || docId);
+    return lock ? { reason: lock.reason, userName: lock.userName } : null;
+  }
+
+  public async unlockDoc(client: Client, docId: string): Promise<void> {
+    await this._authorize(client, docId, "viewers");
+    const lock = getDocLock(docId);
+    if (lock?.client === client) { this.unlock(docId, lock); }
+  }
+
+  /** Locks a document for a client (see docLocks.ts), until unlock() or the client disconnects. */
+  public lock(client: Client, docId: string, reason: DocLockInfo["reason"],
+    options: { onRelease?: () => Promise<void> } = {}): DocLock {
+    const fullUser = client.authSession.fullUser;
+    const lock: DocLock = { reason, userName: fullUser?.name || fullUser?.email || "", client };
+    lockDoc(docId, lock);
+    lock.onRelease = options.onRelease;
+    const interrupted = (why: string) => {
+      log.warn(`EncryptionRelay: ${reason} of ${docId} interrupted: ${why}`);
+      this.unlock(docId, lock);
+    };
+    const stopListening = client.onDestroy(() => interrupted("its author disconnected"));
+    // Its holder keeps it (see renewLock()) as long as they're working on it.
+    let timer: ReturnType<typeof setTimeout>;
+    lock.renew = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => interrupted("its author stopped working on it"), Deps.lockExpiryMs);
+    };
+    lock.renew();
+    lock.stopListening = () => { stopListening(); clearTimeout(timer); };
+    this._broadcast(docId, client,
+      { type: "encryptedDocLock", data: { docId, lock: { reason, userName: lock.userName } } });
+    return lock;
+  }
+
+  public unlock(docId: string, lock: DocLock, options: { decrypted?: boolean } = {}) {
+    if (getDocLock(docId) !== lock) { return; }
+    unlockDoc(docId, lock);
+    lock.stopListening?.();
+    lock.onRelease?.().catch(e => log.warn(`EncryptionRelay: cleaning up after ${lock.reason} failed`, e));
+    this._broadcast(docId, null, {
+      type: "encryptedDocLock", data: { docId, lock: null, ...(options.decrypted ? { decrypted: true } : {}) },
+    });
+  }
+
+  /**
+   * Checks that a member may convert the document back to a regular one: an owner holding the
+   * current key of every scope (who can read everything).
+   */
+  public async authorizeConversion(client: Client, docId: string) {
+    await this._authorize(client, docId, "owners");
+    const userId = this._requireUserId(client);
+    const held = new Set((await this._keys.getWraps(docId, { userId })).map(w => w.keyId));
+    const keys = await this._keys.getKeys(docId);
+    // The document key, and those of columns that are private now.
+    const scopes = new Set([DOC_SCOPE,
+      ...(await this._keys.getBindings(docId)).filter(b => b.releasedAt === null).map(b => b.scope)]);
+    if (!keys.filter(k => k.current && scopes.has(k.scope)).every(k => held.has(k.keyId))) {
+      throw new ApiError("Only owners who can read all of a document's content can decrypt it", 403);
+    }
+  }
+
+  /** The members of a document (whether encrypted or not). */
+  public async getMembers(client: Client, docId: string) {
+    return this._getMembers(client, docId);
+  }
+
+  public checkWraps(wraps: unknown): asserts wraps is DocKeyRecord[] {
+    checkWraps(wraps, { withKeyId: true });
+  }
+
+  public async getHead(docId: string) {
+    return this._getHead(docId);
+  }
+
+  /** The bytes of a payload sent by a member, for the document they locked. */
+  public async takePayload(client: Client, docId: string, source: PayloadSource): Promise<Buffer> {
+    checkPayloadSource(source);
+    const lock = getDocLock(docId);
+    if (lock?.client !== client) { throw new ApiError("Document is not locked", 409); }
+    return this._storage.withDoc(docId, { write: true }, file => file.takePayload(source));
+  }
+
+  /** Closes the document's file (e.g. before replacing it). */
+  public async closeStorage(docId: string) {
+    await this._storage.closeDoc(docId);
+  }
+
+  /** Keeps a lock held by the client (locks expire otherwise, see Deps.lockExpiryMs). */
+  public async renewLock(client: Client, docId: string): Promise<void> {
+    const lock = getDocLock(docId);
+    if (lock?.client !== client) { throw new ApiError("Document is not locked", 409); }
+    lock.renew?.();
+  }
+
+  private _assertUnlocked(client: Client, docId: string) {
+    const lock = getDocLock(docId);
+    if (lock && lock.client !== client) { throw docLockedError(lock); }
+    lock?.renew?.();
   }
 
   private async _requireHolder(docId: string, userId: number, keyId: string) {

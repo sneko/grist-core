@@ -143,6 +143,19 @@ export class MemoryRelay {
     return { accepted: true, actionNum: record.actionNum, timeMs: record.timeMs };
   }
 
+  public restore(from: RelayClient, baseActionNum: number, keyId: string, payload: Base64): EncryptedPushResult {
+    if (this.members.find(m => m.userId === from.userId)?.access !== "owners") {
+      throw new Error("Only owners can restore a document");
+    }
+    if (this.currentKey(DOC_SCOPE)?.keyId !== keyId || baseActionNum !== this.head) {
+      return { accepted: false, head: this.head };
+    }
+    const record = this._append({ kind: "restore", keyId, payload: "", userId: from.userId });
+    this.saveSnapshot(from.userId, record.actionNum, keyId, payload);
+    this._broadcast(from, record);
+    return { accepted: true, actionNum: record.actionNum, timeMs: record.timeMs };
+  }
+
   public releaseScope(from: RelayClient, scope: string, baseActionNum: number, payload?: Base64): EncryptedPushResult {
     if (this.members.find(m => m.userId === from.userId)?.access !== "owners") {
       throw new Error("Only owners can make columns public");
@@ -265,6 +278,16 @@ export class RelayClient implements IEncryptionRelay {
 
   public async createKey(request: NewKeyRequest, snapshot?: { payload: Uint8Array, compact: boolean }) {
     return this._relay.createKey(this, request, snapshot);
+  }
+
+  public async getSnapshot(actionNum: number) {
+    const found = this._relay.snapshots.find(s => s.actionNum === actionNum);
+    if (!found) { throw new Error("Snapshot not found"); }
+    return found;
+  }
+
+  public async restoreSnapshot(baseActionNum: number, keyId: string, payload: Uint8Array) {
+    return this._relay.restore(this, baseActionNum, keyId, bytesToBase64(payload));
   }
 
   public async releaseScope(scope: string, baseActionNum: number, record?: Base64) {

@@ -86,6 +86,8 @@ export interface IEncryptionRelay {
   createKey(request: NewKeyRequest, snapshot?: { payload: Uint8Array, compact: boolean }): Promise<EncryptedPushResult>;
   // With `record`, the encrypted KeyChangeRecord of the change (see KeyHistory).
   releaseScope(scope: string, baseActionNum: number, record?: Base64): Promise<EncryptedPushResult>;
+  getSnapshot(actionNum: number): Promise<EncryptedSnapshotRecord>;
+  restoreSnapshot(baseActionNum: number, keyId: string, payload: Uint8Array): Promise<EncryptedPushResult>;
 }
 
 /** What GristDoc expects to receive for each change (see CommDocUserAction). */
@@ -137,6 +139,19 @@ export interface InvalidChange {
 
 /** Thrown when the document can't be followed anymore, and must be reopened. */
 export class NeedsReloadError extends Error {}
+
+/** Thrown when someone restored an earlier version of the document: it must be reopened. */
+export class DocRestoredError extends NeedsReloadError {
+  constructor(public readonly userId: number | null) {
+    super("An earlier version of this document was restored: please reload it");
+  }
+}
+
+/** The whole content of the document, readable. */
+export interface PlainDocContent {
+  actionNum: number;
+  tables: { [tableId: string]: TableDataAction };
+}
 
 // A snapshot ready to be saved (see _buildSnapshot()).
 interface BuiltSnapshot {
@@ -208,7 +223,7 @@ export class LocalActiveDoc {
   private _lastOwnActionNum = 0;
   private _log: (...args: any[]) => void;
   private _closed = false;
-  // Why the document can't be used anymore, if not just closed (e.g. keys it can't trust).
+  // Why the document can't be used anymore, if not just closed (e.g. someone restored an earlier version).
   private _closedBy?: Error;
   // While loading, nobody is listening for changes yet: they are reflected in what gets fetched.
   private _loading = true;
@@ -395,6 +410,85 @@ export class LocalActiveDoc {
       if (options.compact && this._snapshotNum !== this._head) { await this._saveSnapshot({ compact: true }); }
       return keyId;
     });
+  }
+
+  /**
+   * Replaces the content of the document with that of an earlier snapshot (by an owner who can
+   * read all of it). It gets encrypted again with the current keys, and saved as a new snapshot,
+   * recorded in the history: every browser then reloads the document.
+   */
+  public async restoreSnapshot(actionNum: number): Promise<void> {
+    this._assertCanEdit();
+    return this._exclusive(async () => {
+      const record = await this._relay.getSnapshot(actionNum);
+      const step = (name: string) => this._options.onOpenStep?.(name);
+      const payload = record.payload ? base64ToBytes(record.payload) : await this._relay.fetchSnapshot(record);
+      step(`fetch snapshot (${Math.round(payload.length / 1024)} KB)`);
+      const snapshot = await decryptSnapshot(this._keyring, record.keyId, payload);
+      step("decrypt snapshot");
+      if (snapshot.actionNum !== record.actionNum) { throw new Error("Encrypted snapshot doesn't match the document"); }
+      const privacyThen = ColumnPrivacy.fromMetaTables(snapshot.tables._grist_Tables,
+        snapshot.tables._grist_Tables_column, this._keyring.bindingsAt(snapshot.actionNum));
+      let tables = await unsealTables(snapshot.tables, snapshot.blobs || [], this._keyring, privacyThen,
+        snapshot.actionNum, (message) => { throw new Error(`This version can't be restored: ${message}`); });
+      if (hasLockedCells(tables)) { throw new Error("This version can't be restored: some of its values are locked"); }
+      const docVersion = tables._grist_DocInfo?.[3].schemaVersion?.[0];
+      if (typeof docVersion !== "number" || docVersion > await this._engine.call("get_version")) {
+        throw new Error("This version can't be restored by this version of Grist");
+      }
+      tables = await this._migrate(tables);
+      await this._retryOnConflict(async () => {
+        const restoreNum = this._head + 1;
+        const privacy = ColumnPrivacy.fromMetaTables(tables._grist_Tables, tables._grist_Tables_column,
+          this._keyring.bindingsAt(restoreNum));
+        const built = await this._buildSnapshot(restoreNum, privacy, tables, null);
+        const result = await this._relay.restoreSnapshot(this._head, built!.keyId, built!.payload);
+        if (!result.accepted) { return CONFLICT; }
+        this._head = result.actionNum;
+      });
+      // This document is gone: it must be opened again.
+      this._closed = true;
+    });
+  }
+
+  /**
+   * Returns the whole content of the document, readable (by a member who can read all of it), e.g.
+   * to make it a regular document again. With `extraActions` (e.g. adding access rules), returns
+   * the content as it would be after them (they're not applied to the document). Their results
+   * are passed to the next ones (in a function), e.g. to refer to records added.
+   */
+  public async exportPlain(extraActions: ((previous: any[]) => UserAction[])[] = []): Promise<PlainDocContent> {
+    return this._exclusive(async () => {
+      await this._catchUp([]);
+      if (!this._keyring.canReadAll(this._head)) {
+        throw new Error("Only members who can read everything can do this");
+      }
+      const undos: DocAction[][] = [];
+      try {
+        let previous: any[] = [];
+        for (const makeActions of extraActions) {
+          const result: EngineResult = await this._engine.call("apply_user_actions", makeActions(previous),
+            this._options.engineUser);
+          undos.push(result.undo.map(env => env[1]));
+          previous = result.retValues;
+        }
+        const tables: { [tableId: string]: TableDataAction } = await this._engine.call("fetch_all_tables");
+        if (hasLockedCells(tables)) {
+          throw new Error("Some values of this document are locked: they must be set again first");
+        }
+        return { actionNum: this._head, tables };
+      } finally {
+        for (const undo of undos.reverse()) { await this._revert(undo); }
+      }
+    });
+  }
+
+  /**
+   * Returns a fresh snapshot of the whole content of the document, as a new document would start
+   * from (all of it readable: for a member who can read all of it), e.g. for a copy of it.
+   */
+  public async exportSnapshotTables(): Promise<{ [tableId: string]: TableDataAction }> {
+    return (await this.exportPlain()).tables;
   }
 
   /**
@@ -781,6 +875,12 @@ export class LocalActiveDoc {
   }
 
   private async _applyRemote(record: EncryptedActionRecord) {
+    if (record.kind === "restore") {
+      // The document was replaced: this one can't be followed anymore.
+      this._closed = true;
+      this._closedBy = new DocRestoredError(record.userId);
+      throw this._closedBy;
+    }
     if (record.kind === "key") {
       // A new key (or a column becoming private or public): get our copy of the key, if we have
       // one. Later entries use it.
@@ -1288,6 +1388,11 @@ export class LocalActiveDoc {
     // That's how the document is shared now (e.g. with values sealed that weren't before).
     this._sealedCells.loadSnapshot(built.sealed, built.blobs.blobs);
   }
+}
+
+// Whether some values are locked (see LockedCell.ts).
+function hasLockedCells(tables: { [tableId: string]: TableDataAction }): boolean {
+  return Object.values(tables).some(table => Object.values(table[3]).some(values => values.some(isLockedCell)));
 }
 
 // Whether an action may change which columns are private (or their formulas).

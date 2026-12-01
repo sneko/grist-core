@@ -1006,7 +1006,8 @@
         "Download document...": "Download document...",
         "Suggest changes": "Suggest changes",
         "current version": "current version",
-        "original": "original"
+        "original": "original",
+        "Only members who can read all of the document can copy it": "Only members who can read all of the document can copy it"
     },
     "SiteSwitcher": {
         "Create new team site": "Create new team site",
@@ -3660,7 +3661,9 @@
         "They haven't enabled encryption on their account yet.": "They haven't enabled encryption on their account yet.",
         "{{count}} member(s) enabled encryption and are waiting for you to accept them._one": "{{count}} member enabled encryption and is waiting for you to accept them.",
         "{{count}} member(s) enabled encryption and are waiting for you to accept them._other": "{{count}} members enabled encryption and are waiting for you to accept them.",
-        "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.": "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption."
+        "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.": "{{email}} can only become an owner once they have access to the document: add them as an editor or viewer first, and accept them once they enabled encryption.",
+        "An earlier version of this document was restored: it needs reloading.": "An earlier version of this document was restored: it needs reloading.",
+        "To encrypt a document, first enable encryption on your account.": "To encrypt a document, first enable encryption on your account."
     },
     "EncryptionUI": {
         "End-to-end encryption": "End-to-end encryption",
@@ -3698,7 +3701,44 @@
         "Who has access to this column": "Who has access to this column",
         "Who has access to this table": "Who has access to this table",
         "{{members}} haven't enabled encryption on their account yet: give them access again once they have.": "{{members}} haven't enabled encryption on their account yet: give them access again once they have.",
-        "{{name}} (you)": "{{name}} (you)"
+        "{{name}} (you)": "{{name}} (you)",
+        "As template (structure only, without data)": "As template (structure only, without data)",
+        "Copying the document": "Copying the document",
+        "Done": "Done",
+        "Duplicate": "Duplicate",
+        "Duplicate document": "Duplicate document",
+        "Encrypt": "Encrypt",
+        "Encrypt this document end to end?": "Encrypt this document end to end?",
+        "Encrypting this document": "Encrypting this document",
+        "Make its content readable only in members' browsers: the server can't read it anymore": "Make its content readable only in members' browsers: the server can't read it anymore",
+        "Name": "Name",
+        "Only its members' browsers will be able to read it, not the server.": "Only its members' browsers will be able to read it, not the server.",
+        "Open it": "Open it",
+        "Preparing the content…": "Preparing the content…",
+        "Private tables and columns become access rules, so members who couldn't read them still can't.": "Private tables and columns become access rules, so members who couldn't read them still can't.",
+        "Remove encryption": "Remove encryption",
+        "Remove encryption from this document?": "Remove encryption from this document?",
+        "Removing encryption": "Removing encryption",
+        "Restore": "Restore",
+        "Restore this version?": "Restore this version?",
+        "Saved by {{name}}": "Saved by {{name}}",
+        "Saving…": "Saving…",
+        "Starting…": "Starting…",
+        "The copy is encrypted end to end too, with keys of its own. Private columns stay private. Its members (those of its workspace) can read what they could read in this document.": "The copy is encrypted end to end too, with keys of its own. Private columns stay private. Its members (those of its workspace) can read what they could read in this document.",
+        "The document is encrypted": "The document is encrypted",
+        "The document will be as it was then: changes since will be undone (they're still in the history, as an earlier version). Members who have it open will reload it.": "The document will be as it was then: changes since will be undone (they're still in the history, as an earlier version). Members who have it open will reload it.",
+        "The server will be able to read it again.": "The server will be able to read it again.",
+        "Versions of this document are saved regularly (encrypted): the most recent ones are kept.": "Versions of this document are saved regularly (encrypted): the most recent ones are kept.",
+        "Webhooks, the API and server-side exports stop working. Access rules hiding columns become private columns; rules hiding rows aren't supported (remove them first).": "Webhooks, the API and server-side exports stop working. Access rules hiding columns become private columns; rules hiding rows aren't supported (remove them first).",
+        "Published forms are unpublished: their links stop working. Publish them again for new links.": "Published forms are unpublished: their links stop working. Publish them again for new links.",
+        "latest": "latest",
+        "{{count}} access rule(s) limiting edits were dropped._one": "{{count}} access rule limiting edits was dropped.",
+        "{{count}} access rule(s) limiting edits were dropped._other": "{{count}} access rules limiting edits were dropped.",
+        "{{count}} column(s) hidden by access rules are now private columns._one": "{{count}} column hidden by access rules is now a private column.",
+        "{{count}} column(s) hidden by access rules are now private columns._other": "{{count}} columns hidden by access rules are now private columns.",
+        "{{members}} can't read it until they enable encryption and an owner gives them access.": "{{members}} can't read it until they enable encryption and an owner gives them access.",
+        "{{members}} can't read the copy until they enable encryption and an owner gives them access.": "{{members}} can't read the copy until they enable encryption and an owner gives them access.",
+        "{{name}} (copy)": "{{name}} (copy)"
     },
     "EncryptedAccessRules": {
         "Access rules": "Access rules",
@@ -3720,9 +3760,18 @@
         "Viewing the document as another user": "Viewing the document as another user",
         "You don't have access to it.": "You don't have access to it.",
         "{{name}} (you)": "{{name}} (you)",
-        "Manage users": "Manage users"
+        "Manage users": "Manage users",
+        "To use them, remove encryption from the document in its ": "To use them, remove encryption from the document in its ",
+        "settings": "settings"
     },
     "sortUtil": {
         "This order is based on private columns: saving it would reveal it to all members.": "This order is based on private columns: saving it would reveal it to all members."
+    },
+    "lockOverlay": {
+        "A member": "A member",
+        "Please wait": "Please wait",
+        "{{name}} is encrypting this document end to end. It will open again as soon as it's done.": "{{name}} is encrypting this document end to end. It will open again as soon as it's done.",
+        "{{name}} is removing encryption from this document. It will open again as soon as it's done.": "{{name}} is removing encryption from this document. It will open again as soon as it's done.",
+        "{{name}} is restoring an earlier version of this document. It will open again as soon as it's done.": "{{name}} is restoring an earlier version of this document. It will open again as soon as it's done."
     }
 }

@@ -2,6 +2,8 @@
  * Tests the server side of encrypted documents: the doc option, the relay of encrypted changes
  * between browsers, their storage in the document's file, and the management of keys.
  */
+import { marshalValue, unmarshalValue } from "app/common/encryption/EncryptedPayloads";
+import { gunzip, gzip } from "app/common/encryption/EncryptionCrypto";
 import {
   DOC_SCOPE, DocKeyRecord, ENCRYPTED_DOC_SERVER_ERROR, ENCRYPTED_PART_BYTES, EncryptedDocOpenResult,
   EncryptionKeysResult, EncryptionMember,
@@ -9,6 +11,7 @@ import {
 import { UserAPI } from "app/common/UserAPI";
 import { DocEncryptionKey, DocEncryptionKeyWrap } from "app/gen-server/entity/DocEncryption";
 import { encryptionUserIdFor, getEncryptionClientConfig } from "app/server/lib/encryption/encryptionConfig";
+import { Deps as RelayDeps } from "app/server/lib/encryption/EncryptionRelay";
 import { SQLiteDB } from "app/server/lib/SQLiteDB";
 import { TestServer } from "test/gen-server/apiUtils";
 import { GristClient, openClient } from "test/server/gristClient";
@@ -664,5 +667,303 @@ describe("encryption/EncryptionRelay", function() {
       assert.deepEqual(opened.keys.filter(k => k.current).map(k => k.keyId).sort(), ["column:salary~1", "doc~k2"]);
       assert.notInclude(opened.keys.map(k => k.keyId), "doc~lost");
     });
+
+    it("lets owners restore earlier versions, recorded in the history", async function() {
+      const alice = await connect("chimpy@getgrist.com");
+      const bob = await connect("charon@getgrist.com");
+      await call(alice, "openEncryptedDoc", sensitiveDocId);
+      await call(bob, "openEncryptedDoc", sensitiveDocId);
+      await call(alice, "pushEncryptedAction", sensitiveDocId, 3, "doc~k2", b64("c4"));
+      assert.deepInclude((await nextMessage(bob, "encryptedDocAction"))?.data.action, { actionNum: 4 });
+      const snapshots = await call(bob, "listEncryptedSnapshots", sensitiveDocId);
+      assert.deepEqual(snapshots.map((s: any) => [s.actionNum, s.keyId, s.userId]),
+        [[3, "doc~k2", ids["charon@getgrist.com"]], [2, "doc~k1", ids["chimpy@getgrist.com"]]]);
+      assert.deepInclude(await call(bob, "getEncryptedSnapshot", sensitiveDocId, 3), { payload: b64("state3") });
+      // Only owners, with the current key, on top of the latest change.
+      await assert.isRejected(call(bob, "restoreEncryptedSnapshot", sensitiveDocId, 4, "doc~k2", b64("old")),
+        /access/i);
+      await assert.isRejected(call(alice, "restoreEncryptedSnapshot", sensitiveDocId, 4, "doc~k1", b64("old")),
+        /current document key/);
+      assert.deepEqual(await call(alice, "restoreEncryptedSnapshot", sensitiveDocId, 3, "doc~k2", b64("old")),
+        { accepted: false, head: 4 });
+      assert.deepInclude(await call(alice, "restoreEncryptedSnapshot", sensitiveDocId, 4, "doc~k2", b64("old")),
+        { accepted: true, actionNum: 5 });
+      assert.deepInclude((await nextMessage(bob, "encryptedDocAction"))?.data.action,
+        { actionNum: 5, kind: "restore", keyId: "doc~k2" });
+      const opened: EncryptedDocOpenResult = await call(bob, "openEncryptedDoc", sensitiveDocId);
+      assert.deepInclude(opened.snapshot, { actionNum: 5, payload: b64("old") });
+      // The previous version is still there (as an earlier one).
+      assert.deepEqual((await call(bob, "listEncryptedSnapshots", sensitiveDocId)).map((s: any) => s.actionNum),
+        [5, 3, 2]);
+    });
+
+    it("lets owners lock documents for a while", async function() {
+      const alice = await connect("chimpy@getgrist.com");
+      const bob = await connect("charon@getgrist.com");
+      await call(alice, "openEncryptedDoc", sensitiveDocId);
+      await call(bob, "openEncryptedDoc", sensitiveDocId);
+      await assert.isRejected(call(bob, "lockEncryptedDoc", sensitiveDocId, "restoring"), /access/i);
+      await call(alice, "lockEncryptedDoc", sensitiveDocId, "restoring");
+      assert.deepEqual((await nextMessage(bob, "encryptedDocLock"))?.data,
+        { docId: sensitiveDocId, lock: { reason: "restoring", userName: "Chimpy" } });
+      assert.deepEqual(await call(bob, "getDocLock", sensitiveDocId), { reason: "restoring", userName: "Chimpy" });
+      // Others can't change it meanwhile; its owner can.
+      await assert.isRejected(call(bob, "pushEncryptedAction", sensitiveDocId, 5, "doc~k2", b64("c6")),
+        /being changed by another member/);
+      await assert.isRejected(call(alice, "lockEncryptedDoc", sensitiveDocId, "restoring"), /being changed/);
+      assert.deepInclude(await call(alice, "pushEncryptedAction", sensitiveDocId, 5, "doc~k2", b64("c6")),
+        { accepted: true });
+      // Released when its owner is done, or gone.
+      await call(alice, "unlockEncryptedDoc", sensitiveDocId);
+      assert.deepEqual((await nextMessage(bob, "encryptedDocLock"))?.data, { docId: sensitiveDocId, lock: null });
+      const lockExpiryMs = RelayDeps.lockExpiryMs;
+      RelayDeps.lockExpiryMs = 300;
+      try {
+        await call(alice, "lockEncryptedDoc", sensitiveDocId, "restoring");
+        assert.deepEqual((await nextMessage(bob, "encryptedDocLock"))?.data.lock,
+          { reason: "restoring", userName: "Chimpy" });
+        // Kept as long as its owner renews it.
+        await new Promise(r => setTimeout(r, 200));
+        await call(alice, "renewDocLock", sensitiveDocId);
+        await new Promise(r => setTimeout(r, 200));
+        assert.isNotNull(await call(bob, "getDocLock", sensitiveDocId));
+        await alice.close();
+        assert.deepEqual((await nextMessage(bob, "encryptedDocLock"))?.data, { docId: sensitiveDocId, lock: null });
+      } finally {
+        RelayDeps.lockExpiryMs = lockExpiryMs;
+      }
+      assert.isNull(await call(bob, "getDocLock", sensitiveDocId));
+      assert.deepInclude(await call(bob, "pushEncryptedAction", sensitiveDocId, 6, "doc~k2", b64("c7")),
+        { accepted: true });
+    });
+  });
+
+  describe("new documents set up at once", function() {
+    it("sets up keys, private columns and the first snapshot together", async function() {
+      const newDocId = await owner.newDoc({ name: "copy", options: { encryption: { version: 1 } } }, wsId);
+      const alice = await connect("chimpy@getgrist.com");
+      const bob = await connect("charon@getgrist.com");
+      const init = {
+        docKey: { keyId: "doc~c", wraps: [wrap(ids["chimpy@getgrist.com"]), wrap(ids["charon@getgrist.com"])] },
+        columnKeys: [{ scope: "column:s", keyId: "column:s~1", colRef: 3, wraps: [wrap(ids["chimpy@getgrist.com"])] }],
+        snapshot: b64("first"),
+      };
+      await assert.isRejected(call(bob, "initializeEncryptedDoc", newDocId, init), /access/i);
+      await assert.isRejected(call(alice, "initializeEncryptedDoc", newDocId,
+        { ...init, columnKeys: [{ ...init.columnKeys[0], colRef: 0 }] }), /Invalid key/);
+      await assert.isRejected(call(alice, "initializeEncryptedDoc", newDocId,
+        { ...init, docKey: { keyId: "doc~c",
+          wraps: [wrap(ids["outsider@getgrist.com"]), wrap(ids["chimpy@getgrist.com"])] } }),
+      /only be given to members/);
+      // Nothing was kept of refused attempts.
+      assert.deepEqual((await call(alice, "openEncryptedDoc", newDocId)).keys, []);
+      await call(alice, "initializeEncryptedDoc", newDocId, init);
+      const opened: EncryptedDocOpenResult = await call(bob, "openEncryptedDoc", newDocId);
+      assert.deepInclude(opened.snapshot, { actionNum: 0, keyId: "doc~c", payload: b64("first") });
+      assert.deepEqual(opened.bindings, [{ scope: "column:s", colRef: 3, boundAt: 0, releasedAt: null }]);
+      assert.deepEqual(opened.myKeys.map(k => k.keyId), ["doc~c"]);
+      await assert.isRejected(call(alice, "initializeEncryptedDoc", newDocId, init), /already initialized/);
+      await owner.deleteDoc(newDocId);
+    });
+  });
+
+  describe("conversion", function() {
+    let regularDocId: string;
+    let tables: any;
+
+    before(async function() {
+      regularDocId = await owner.newDoc({ name: "to encrypt" }, wsId);
+      const docApi = owner.getDocAPI(regularDocId);
+      await docApi.addRows("Table1", { A: ["secret one", "secret two"] });
+    });
+
+    it("refuses to encrypt documents with attachments, for now", async function() {
+      const attachmentsDocId = await owner.newDoc({ name: "with attachments" }, wsId);
+      await owner.getDocAPI(attachmentsDocId).uploadAttachment(new Blob(["attached content"]), "notes.txt");
+      const alice = await connect("chimpy@getgrist.com");
+      await assert.isRejected(call(alice, "beginDocEncryption", attachmentsDocId), /with attachments/);
+      // Not locked: it opens as usual.
+      assert.isNull(await call(alice, "getDocLock", attachmentsDocId));
+      await owner.deleteDoc(attachmentsDocId);
+    });
+
+    it("encrypts regular documents", async function() {
+      const alice = await connect("chimpy@getgrist.com");
+      let bob = await connect("charon@getgrist.com");
+      assert.isUndefined((await bob.send("openDoc", regularDocId)).error);
+      await assert.isRejected(call(bob, "beginDocEncryption", regularDocId), /access/i);
+
+      const start = await call(alice, "beginDocEncryption", regularDocId);
+      assert.sameMembers(start.members.map((m: any) => m.email),
+        ["chimpy@getgrist.com", "charon@getgrist.com", "kiwi@getgrist.com"]);
+      // Members who had it open got disconnected from it (their browser reconnects), and can't open
+      // it meanwhile.
+      assert.isNotNull(await nextMessage(bob, "docShutdown"));
+      bob = await connect("charon@getgrist.com");
+      const locked = await bob.send("openDoc", regularDocId);
+      assert.match(locked.error!, /being changed by another member/);
+      assert.deepEqual(locked.details?.docLock, { reason: "encrypting", userName: "Chimpy" });
+      await assert.isRejected(owner.getDocAPI(regularDocId).getRows("Table1"), /being changed/);
+      assert.deepEqual(await call(bob, "getDocLock", regularDocId), { reason: "encrypting", userName: "Chimpy" });
+      // Only the member encrypting it gets its content.
+      await assert.isRejected(call(bob, "fetchConversionData", regularDocId, 0, 10), /isn't being encrypted/);
+      const data = Buffer.from(await call(alice, "fetchConversionData", regularDocId, 0, start.size), "base64");
+      tables = unmarshalValue(await gunzip(data)).tables;
+      assert.deepEqual(tables.Table1[3].A, ["secret one", "secret two"]);
+
+      // Its new content goes next to it, until it's complete.
+      const path = home.server.getStorageManager().getPath(regularDocId);
+      assert.isTrue(await fse.pathExists(path + ".encrypting.tmp"));
+      await assert.isRejected(call(alice, "commitDocEncryption", regularDocId, "doc~new",
+        [wrap(ids["outsider@getgrist.com"])], b64("snapshot")), /copy for its creator/);
+      await call(alice, "commitDocEncryption", regularDocId, "doc~new",
+        [wrap(ids["chimpy@getgrist.com"]), wrap(ids["charon@getgrist.com"])], b64("snapshot"));
+
+      // It's an encrypted document now, which members open as such.
+      assert.deepEqual((await owner.getDoc(regularDocId)).options?.encryption, { version: 1 });
+      assert.include((await bob.send("openDoc", regularDocId)).error, ENCRYPTED_DOC_SERVER_ERROR);
+      const opened: EncryptedDocOpenResult = await call(bob, "openEncryptedDoc", regularDocId);
+      assert.deepInclude(opened.snapshot, { actionNum: 0, keyId: "doc~new", payload: b64("snapshot") });
+      assert.deepEqual(opened.myKeys.map(k => k.keyId), ["doc~new"]);
+      // Nothing readable is left in its file.
+      assert.isFalse(await fse.pathExists(path + ".encrypting.tmp"));
+      assert.isFalse(await fse.pathExists(path + ".encrypting"));
+      const db = await SQLiteDB.openDBRaw(path);
+      try {
+        const names = (await db.all("SELECT name FROM sqlite_master WHERE type = 'table'")).map((r: any) => r.name);
+        assert.includeMembers(names, ["_gristsys_EncryptedActions", "_gristsys_EncryptedSnapshots"]);
+        assert.deepEqual(names.filter((name: string) => !name.startsWith("_gristsys_Encrypted")), []);
+      } finally {
+        await db.close();
+      }
+    });
+
+    it("makes encrypted documents regular ones again", async function() {
+      const alice = await connect("chimpy@getgrist.com");
+      const bob = await connect("charon@getgrist.com");
+      await call(alice, "openEncryptedDoc", regularDocId);
+      await call(bob, "openEncryptedDoc", regularDocId);
+      // Only owners who can read everything.
+      await assert.isRejected(call(bob, "beginDocDecryption", regularDocId), /access/i);
+      await call(alice, "beginDocDecryption", regularDocId);
+      assert.deepEqual((await nextMessage(bob, "encryptedDocLock"))?.data.lock,
+        { reason: "decrypting", userName: "Chimpy" });
+      await assert.isRejected(call(bob, "pushEncryptedAction", regularDocId, 0, "doc~new", b64("c1")),
+        /being changed by another member/);
+
+      tables.Table1[3].A = ["secret one", "secret three"];
+      const payload = await gzip(marshalValue({ tables }));
+      await assert.isRejected(call(alice, "commitDocDecryption", regularDocId, 3, b64String(payload)),
+        /changed meanwhile/);
+      await call(alice, "commitDocDecryption", regularDocId, 0, b64String(payload));
+      assert.deepEqual((await nextMessage(bob, "encryptedDocLock"))?.data,
+        { docId: regularDocId, lock: null, decrypted: true });
+
+      // A regular document again, without keys.
+      assert.isNull((await owner.getDoc(regularDocId)).options?.encryption ?? null);
+      assert.deepEqual((await owner.getDocAPI(regularDocId).getRows("Table1")).A, ["secret one", "secret three"]);
+      assert.deepEqual(await home.dbManager.connection.manager.find(DocEncryptionKeyWrap,
+        { where: { docId: regularDocId } }), []);
+      await assert.isRejected(call(alice, "openEncryptedDoc", regularDocId), /not end-to-end encrypted/);
+    });
+
+    it("turns access rules hiding columns into private columns", async function() {
+      const rulesDocId = await owner.newDoc({ name: "with rules" }, wsId);
+      const docApi = owner.getDocAPI(rulesDocId);
+      await docApi.addRows("Table1", { A: ["Ana", "Ben"], B: [52100, 61300] });
+      const addRules = (resource: { tableId: string, colIds: string }, rules: { aclFormula: string,
+        permissionsText: string }[]) => docApi.applyUserActions([
+        ["AddRecord", "_grist_ACLResources", -1, resource],
+        ...rules.map((r, i) => ["AddRecord", "_grist_ACLRules", null, { resource: -1, rulePos: i + 1, ...r }]),
+      ]);
+      // Kiwi can't read B; nobody but owners can edit A.
+      await addRules({ tableId: "Table1", colIds: "B" },
+        [{ aclFormula: "user.Email == 'kiwi@getgrist.com'", permissionsText: "-R" }]);
+      await addRules({ tableId: "Table1", colIds: "A" },
+        [{ aclFormula: "user.Access != OWNER", permissionsText: "-U" }]);
+      const alice = await connect("chimpy@getgrist.com");
+      const start = await call(alice, "beginDocEncryption", rulesDocId);
+      assert.lengthOf(start.columnAudiences, 1);
+      const colRefB = start.columnAudiences[0].colRef;
+      assert.sameMembers(start.columnAudiences[0].userIds, [ids["chimpy@getgrist.com"], ids["charon@getgrist.com"]]);
+      assert.equal(start.droppedRules, 1);
+      // The column key, for those who can read it, recorded with the document key.
+      await call(alice, "commitDocEncryption", rulesDocId, "doc~rules", [wrap(ids["chimpy@getgrist.com"])],
+        b64("snapshot"), [{ scope: "column:b", keyId: "column:b~1", colRef: colRefB,
+          wraps: [wrap(ids["chimpy@getgrist.com"]), wrap(ids["charon@getgrist.com"])] }]);
+      const opened: EncryptedDocOpenResult = await call(alice, "openEncryptedDoc", rulesDocId);
+      assert.deepEqual(opened.bindings, [{ scope: "column:b", colRef: colRefB, boundAt: 0, releasedAt: null }]);
+      assert.sameMembers(opened.keys.map(k => k.keyId), ["doc~rules", "column:b~1"]);
+      await owner.deleteDoc(rulesDocId);
+    });
+
+    it("turns access rules hiding whole tables into private tables", async function() {
+      const rulesDocId = await owner.newDoc({ name: "with table rules" }, wsId);
+      const docApi = owner.getDocAPI(rulesDocId);
+      await docApi.applyUserActions([["AddTable", "Salaries", [{ id: "Amount", type: "Numeric", isFormula: false }]]]);
+      await docApi.addRows("Salaries", { Amount: [52100] });
+      // Kiwi can't see the Salaries table at all.
+      await docApi.applyUserActions([
+        ["AddRecord", "_grist_ACLResources", -1, { tableId: "Salaries", colIds: "*" }],
+        ["AddRecord", "_grist_ACLRules", null, { resource: -1, rulePos: 1,
+          aclFormula: "user.Email == 'kiwi@getgrist.com'", permissionsText: "-CRUD" }],
+      ]);
+      const tables = await docApi.getRecords("_grist_Tables");
+      const salariesRef = Number(tables.find(t => t.fields.tableId === "Salaries")!.id);
+      const alice = await connect("chimpy@getgrist.com");
+      const start = await call(alice, "beginDocEncryption", rulesDocId);
+      // One private table (its target is minus its row id), rather than private columns.
+      assert.deepEqual(start.columnAudiences.map((a: { colRef: number }) => a.colRef), [-salariesRef]);
+      assert.sameMembers(start.columnAudiences[0].userIds, [ids["chimpy@getgrist.com"], ids["charon@getgrist.com"]]);
+      await call(alice, "abortDocConversion", rulesDocId);
+      await owner.deleteDoc(rulesDocId);
+    });
+
+    it("refuses to encrypt documents whose rules depend on their content", async function() {
+      const rowsDocId = await owner.newDoc({ name: "row rules" }, wsId);
+      const docApi = owner.getDocAPI(rowsDocId);
+      await docApi.addRows("Table1", { A: ["mine", "theirs"] });
+      await docApi.applyUserActions([
+        ["AddRecord", "_grist_ACLResources", -1, { tableId: "Table1", colIds: "*" }],
+        ["AddRecord", "_grist_ACLRules", null, { resource: -1, rulePos: 1,
+          aclFormula: "user.Email == 'kiwi@getgrist.com' and rec.A == 'mine'", permissionsText: "-R" }],
+      ]);
+      const alice = await connect("chimpy@getgrist.com");
+      await assert.isRejected(call(alice, "beginDocEncryption", rowsDocId), /depend on its content/);
+      // Nothing changed: it opens as usual.
+      assert.deepEqual((await docApi.getRows("Table1")).A, ["mine", "theirs"]);
+      await owner.deleteDoc(rowsDocId);
+    });
+
+    it("drops what was prepared when interrupted", async function() {
+      const lockExpiryMs = RelayDeps.lockExpiryMs;
+      RelayDeps.lockExpiryMs = 1000;
+      const alice = await connect("chimpy@getgrist.com");
+      const path = home.server.getStorageManager().getPath(regularDocId);
+      try {
+        await call(alice, "beginDocEncryption", regularDocId);
+        assert.isTrue(await fse.pathExists(path + ".encrypting.tmp"));
+        // Its author stops (e.g. closes their browser).
+        await alice.close();
+      } finally {
+        RelayDeps.lockExpiryMs = lockExpiryMs;
+      }
+      // (Dropped once released.)
+      await waitFor(async () => !await fse.pathExists(path + ".encrypting.tmp"), 5000);
+      // Still a regular document, which opens as usual.
+      assert.deepEqual((await owner.getDocAPI(regularDocId).getRows("Table1")).A, ["secret one", "secret three"]);
+    });
   });
 });
+
+function b64String(bytes: Uint8Array) {
+  return Buffer.from(bytes).toString("base64");
+}
+
+async function waitFor(check: () => Promise<boolean>, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!await check()) {
+    if (Date.now() > deadline) { throw new Error("Timed out"); }
+    await new Promise(r => setTimeout(r, 50));
+  }
+}

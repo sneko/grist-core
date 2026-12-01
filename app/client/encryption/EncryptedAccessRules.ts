@@ -12,6 +12,7 @@ import { reportError } from "app/client/models/errors";
 import { urlState } from "app/client/models/gristUrlState";
 import { cssSettingsPage, SectionCard, SectionItem } from "app/client/ui/SettingsLayout";
 import { hoverTooltip } from "app/client/ui/tooltips";
+import { textButton } from "app/client/ui2018/buttons";
 import { testId, theme } from "app/client/ui2018/cssVars";
 import { icon } from "app/client/ui2018/icons";
 import { waitObs } from "app/common/gutil";
@@ -92,6 +93,12 @@ export function buildEncryptedAccessRules(owner: MultiHolder, gristDoc: GristDoc
           dom("li", t("Different editing permissions per table or column, and checks of new values")),
           dom("li", t("Viewing the document as another user")),
         ),
+        isDocOwner ? dom("p",
+          t("To use them, remove encryption from the document in its "),
+          textButton(t("settings"), urlState().setLinkUrl({ docPage: "settings" }),
+            testId("acl-encrypted-settings")),
+          ".",
+        ) : null,
       ),
     ]),
     testId("acl-encrypted"),

@@ -3,22 +3,30 @@
  * headers), and members' access (in the document's settings). Only shown for encrypted
  * documents, through DocComm.encryption (see types.ts).
  */
+import { cssSmallButton } from "app/client/components/Forms/styles";
 import { domAsync } from "app/client/lib/domAsync";
+import { loadEncryption } from "app/client/lib/imports";
 import { makeT } from "app/client/lib/localization";
 import { reportError, reportSuccess, reportWarning } from "app/client/models/errors";
+import { urlState } from "app/client/models/gristUrlState";
+import { textInput } from "app/client/ui/inputs";
 import { cssLabel, cssRow } from "app/client/ui/RightPanelStyles";
 import { SectionItem } from "app/client/ui/SettingsLayout";
 import { hoverTooltip } from "app/client/ui/tooltips";
-import { textButton } from "app/client/ui2018/buttons";
+import { basicButton, primaryButton, textButton } from "app/client/ui2018/buttons";
 import { labeledSquareCheckbox } from "app/client/ui2018/checkbox";
 import { testId, theme } from "app/client/ui2018/cssVars";
 import { icon } from "app/client/ui2018/icons";
-import { saveModal } from "app/client/ui2018/modals";
+import { confirmModal, cssModalBody, cssModalButtons, cssModalTitle, modal, saveModal } from "app/client/ui2018/modals";
 import { EncryptionMember } from "app/common/encryption/EncryptionTypes";
+import { EncryptionClientConfig } from "app/common/gristUrls";
+import { getGristConfig } from "app/common/urlUtils";
+import { Document } from "app/common/UserAPI";
 
 import { Computed, dom, DomContents, MultiHolder, Observable, styled } from "grainjs";
 
 import type { GristDoc } from "app/client/components/GristDoc";
+import type { EncryptionSummary } from "app/client/encryption/DocConversion";
 import type { IDocEncryption, KeyGrantResult } from "app/client/encryption/types";
 import type { ColumnRec } from "app/client/models/entities/ColumnRec";
 import type { TableRec } from "app/client/models/entities/TableRec";
@@ -301,8 +309,190 @@ export function buildEncryptionSettings(owner: MultiHolder, gristDoc: GristDoc):
     id: "encryption-status",
     name: t("End-to-end encryption"),
     description: t("Its content is encrypted in members' browsers: the server can't read it"),
-    value: cssStatus(icon("Lock"), t("On")),
+    value: (encryption.isOwner && encryption.canReadAll) ? cssSmallButton(t("Remove encryption"),
+      dom.on("click", () => confirmDecryption(encryption)),
+      testId("encryption-decrypt")) : cssStatus(icon("Lock"), t("On")),
   });
+}
+
+function confirmDecryption(encryption: IDocEncryption) {
+  confirmModal(t("Remove encryption from this document?"), t("Remove encryption"), () => {
+    runWithProgress(t("Removing encryption"),
+      onProgress => encryption.decryptDocument(onProgress),
+      () => window.location.reload());
+  }, {
+    explanation: cssExplanation(
+      dom("p", t("The server will be able to read it again.")),
+      dom("p", t("Private tables and columns become access rules, so members who couldn't read them still can't.")),
+    ),
+  });
+}
+
+/**
+ * The "Encryption" section of the settings of a regular document (for owners, when encrypted
+ * documents are enabled): to encrypt it end to end.
+ */
+export function buildEncryptDocumentSection(owner: MultiHolder, gristDoc: GristDoc): DomContents {
+  const config = getGristConfig().encryption;
+  const docModel = gristDoc.docPageModel;
+  const doc = docModel.currentDoc.get();
+  const userId = docModel.appModel.currentValidUser?.id;
+  if (!config || !doc || !userId) { return null; }
+  return SectionItem({
+    id: "encryption-encrypt",
+    name: t("End-to-end encryption"),
+    description: t("Make its content readable only in members' browsers: the server can't read it anymore"),
+    value: cssSmallButton(t("Encrypt"),
+      dom.on("click", () => confirmEncryption(gristDoc, doc.id, userId, config)),
+      testId("encryption-encrypt")),
+  });
+}
+
+// First makes sure the user enabled encryption on their account, then asks to confirm.
+function confirmEncryption(gristDoc: GristDoc, docId: string, userId: number, config: EncryptionClientConfig) {
+  loadEncryption().then(async (module) => {
+    try {
+      await module.ensureReadyToEncrypt(gristDoc.app.comm, docId, config);
+    } catch (e) {
+      // (Giving up the setup isn't an error.)
+      if (e instanceof module.SetupCancelledError) { return; }
+      throw e;
+    }
+    askToEncrypt(gristDoc, docId, userId, config);
+  }).catch(reportError);
+}
+
+function askToEncrypt(gristDoc: GristDoc, docId: string, userId: number, config: EncryptionClientConfig) {
+  confirmModal(t("Encrypt this document end to end?"), t("Encrypt"), () => {
+    const comm = gristDoc.app.comm;
+    let summary: EncryptionSummary | undefined;
+    runWithProgress(t("Encrypting this document"), async (onProgress) => {
+      const module = await loadEncryption();
+      summary = await module.encryptDocument(comm, docId, userId, config, onProgress,
+        vault => module.ensureVaultKeys(vault, "encrypt"));
+    }, () => showEncryptionSummary(summary));
+  }, {
+    explanation: cssExplanation(
+      dom("p", t("Only its members' browsers will be able to read it, not the server.")),
+      dom("p", t(`Webhooks, the API and server-side exports stop working. Access rules hiding columns become private columns; rules hiding rows aren't supported (remove them first).`)),
+      dom("p", t("Published forms are unpublished: their links stop working. Publish them again for new links.")),
+    ),
+  });
+}
+
+// After encrypting a document: what changed besides, if anything, then reopening it.
+function showEncryptionSummary(summary: EncryptionSummary | undefined) {
+  const notes = [
+    summary?.privateColumns ? t("{{count}} column(s) hidden by access rules are now private columns.",
+      { count: summary.privateColumns }) : null,
+    summary?.droppedRules ? t("{{count}} access rule(s) limiting edits were dropped.",
+      { count: summary.droppedRules }) : null,
+    summary?.waitingMembers.length ? t(`{{members}} can't read it until they enable encryption and an owner gives them access.`, { members: summary.waitingMembers.join(", ") }) : null,
+  ].filter(Boolean);
+  if (notes.length === 0) {
+    window.location.reload();
+    return;
+  }
+  modal(() => [
+    cssModalTitle(t("The document is encrypted"), testId("encryption-summary")),
+    cssModalBody(notes.map(note => dom("p", note))),
+    cssModalButtons(primaryButton(t("Open it"), dom.on("click", () => window.location.reload()),
+      testId("encryption-summary-ok"))),
+  ], { noClickAway: true, noEscapeKey: true });
+}
+
+/**
+ * Runs a long task, showing its progress in a dialog that can't be dismissed meanwhile. Calls
+ * onDone once it's done; on failure, reports the error.
+ */
+export function runWithProgress(title: string,
+  task: (onProgress: (fraction: number, step: string) => void) => Promise<void>, onDone: () => void) {
+  modal((ctl, owner) => {
+    const fraction = Observable.create(owner, 0);
+    const step = Observable.create(owner, "");
+    task((f, s) => { if (!owner.isDisposed()) { fraction.set(f); step.set(s); } })
+      .then(() => { ctl.close(); onDone(); })
+      .catch((e) => { ctl.close(); reportError(e); });
+    return [
+      cssModalTitle(title, testId("encryption-progress")),
+      cssModalBody(
+        cssProgressBar(cssProgressFill(dom.style("width", use => `${Math.round(use(fraction) * 100)}%`))),
+        cssHint(dom.text(use => describeStep(use(step)))),
+      ),
+    ];
+  }, { noClickAway: true, noEscapeKey: true });
+}
+
+function describeStep(step: string): string {
+  switch (step) {
+    case "content": return t("Preparing the content…");
+    case "saving": return t("Saving…");
+    case "done": return t("Done");
+    default: return t("Starting…");
+  }
+}
+
+/**
+ * Copies an encrypted document into a new one (in the same workspace), after asking for its name
+ * and whether to copy its data or only its structure. Opens the copy once done.
+ */
+export function copyEncryptedDocument(gristDoc: GristDoc, doc: Document) {
+  const encryption = getEncryption(gristDoc);
+  if (!encryption || !doc.workspace) { return; }
+  saveModal((ctl, owner) => {
+    const name = Observable.create(owner, t("{{name}} (copy)", { name: doc.name }));
+    const asTemplate = Observable.create(owner, false);
+    return {
+      title: t("Duplicate document"),
+      body: [
+        cssRow(textInput(name, { placeholder: t("Name") }, testId("encrypted-copy-name"))),
+        cssRow(labeledSquareCheckbox(asTemplate, t("As template (structure only, without data)"),
+          testId("encrypted-copy-template"))),
+        cssHint(t(`The copy is encrypted end to end too, with keys of its own. Private columns stay private. Its members (those of its workspace) can read what they could read in this document.`)),
+      ],
+      saveLabel: t("Duplicate"),
+      saveDisabled: Computed.create(owner, use => !use(name).trim()),
+      saveFunc: async () => {
+        const api = gristDoc.docPageModel.appModel.api;
+        const newDocId = await api.newDoc({ name: name.get().trim(), options: { encryption: { version: 1 } } },
+          doc.workspace.id);
+        let waiting: string[] = [];
+        runWithProgress(t("Copying the document"), async (onProgress) => {
+          waiting = (await encryption.copyTo(newDocId, { asTemplate: asTemplate.get() }, onProgress)).waitingMembers;
+        }, () => {
+          urlState().pushUrl({ doc: newDocId }).catch(reportError);
+          if (waiting.length > 0) {
+            reportWarning(t(`{{members}} can't read the copy until they enable encryption and an owner gives them access.`, { members: waiting.join(", ") }));
+          }
+        });
+      },
+    };
+  });
+}
+
+/**
+ * The versions of an encrypted document the server keeps, which owners who can read all of it
+ * can restore (for the "Document history" panel).
+ */
+export function buildEncryptedSnapshots(owner: MultiHolder, gristDoc: GristDoc): DomContents {
+  const encryption = getEncryption(gristDoc);
+  if (!encryption) { return null; }
+  const canRestore = encryption.isOwner && encryption.canReadAll;
+  return [
+    cssHint(t("Versions of this document are saved regularly (encrypted): the most recent ones are kept.")),
+    domAsync(encryption.listSnapshots().then(snapshots => snapshots.map((snapshot, i) => cssSnapshot(
+      dom("div",
+        dom("div", new Date(snapshot.timeMs).toLocaleString(), i === 0 ? ` (${t("latest")})` : null),
+        cssSnapshotDetails(snapshot.userName ? t("Saved by {{name}}", { name: snapshot.userName }) : ""),
+      ),
+      (canRestore && i > 0) ? basicButton(t("Restore"),
+        dom.on("click", () => confirmModal(t("Restore this version?"), t("Restore"),
+          () => encryption.restoreSnapshot(snapshot.actionNum),
+          { explanation: t(`The document will be as it was then: changes since will be undone (they're still in the history, as an earlier version). Members who have it open will reload it.`) })),
+        testId("encrypted-snapshot-restore")) : null,
+      testId("encrypted-snapshot"),
+    )))),
+  ];
 }
 
 const cssHint = styled("div", `
@@ -370,4 +560,34 @@ const cssStatus = styled("div", `
   gap: 4px;
   color: ${theme.controlPrimaryBg};
   --icon-color: ${theme.controlPrimaryBg};
+`);
+const cssExplanation = styled("div", `
+  line-height: 1.4;
+  & p { margin: 0 0 8px 0; }
+`);
+
+const cssProgressBar = styled("div", `
+  height: 6px;
+  border-radius: 3px;
+  margin: 8px 16px;
+  background-color: ${theme.pagePanelsBorder};
+  overflow: hidden;
+`);
+
+const cssProgressFill = styled("div", `
+  height: 100%;
+  background-color: ${theme.controlPrimaryBg};
+  transition: width 0.3s;
+`);
+
+const cssSnapshot = styled("div", `
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 8px 16px;
+`);
+
+const cssSnapshotDetails = styled("div", `
+  color: ${theme.lightText};
 `);

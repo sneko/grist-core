@@ -12,10 +12,12 @@
  *  4. Follow changes from other browsers, as the server forwards them.
  *
  * It also offers what the rest of the client needs to manage private columns and tables (see
- * EncryptionUI.ts).
+ * EncryptionUI.ts), and to restore, copy or decrypt the document (see DocConversion.ts).
  */
 import { Comm } from "app/client/components/Comm";
+import { copyDocument, decryptDocument, ProgressCallback } from "app/client/encryption/DocConversion";
 import { getKeyVault } from "app/client/encryption/keyVaults";
+import { isLockedHere, lockingHere, showLockOverlay } from "app/client/encryption/lockOverlay";
 import { IDocEncryption, KeyGrantResult } from "app/client/encryption/types";
 import { WorkerEngine } from "app/client/encryption/WorkerEngine";
 import { makeT } from "app/client/lib/localization";
@@ -23,17 +25,17 @@ import { reportError, reportMessage } from "app/client/models/errors";
 import { bigBasicButton, bigPrimaryButton } from "app/client/ui2018/buttons";
 import { cssModalBody, cssModalButtons, cssModalTitle, modal } from "app/client/ui2018/modals";
 import { ActiveDocAPI } from "app/common/ActiveDocAPI";
-import { CommEncryptedDocAction, CommEncryptedDocKeys } from "app/common/CommTypes";
+import { CommEncryptedDocAction, CommEncryptedDocKeys, CommEncryptedDocLock } from "app/common/CommTypes";
 import { OpenLocalDocResult } from "app/common/DocListAPI";
 import { base64ToBytes, bytesToBase64, IKeyVault, KeyRecipient } from "app/common/encryption/EncryptionCrypto";
 import {
-  Base64, DOC_SCOPE, DocKeyRecord, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedPushResult, EncryptedSnapshotRecord, EncryptionKeysResult, EncryptionMember, makeColumnScope, makeKeyId,
-  NewKeyRequest, PayloadSource, tableTarget,
+  Base64, DOC_SCOPE, DocKeyRecord, DocLockInfo, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedDocOpenResult,
+  EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult, EncryptionMember,
+  makeColumnScope, makeKeyId, NewKeyRequest, PayloadSource, tableTarget,
 } from "app/common/encryption/EncryptionTypes";
 import { Keyring } from "app/common/encryption/Keyring";
 import {
-  IEncryptionRelay, InvalidChange, LocalActiveDoc, LocalDocUserAction, NeedsReloadError,
+  DocRestoredError, IEncryptionRelay, InvalidChange, LocalActiveDoc, LocalDocUserAction, NeedsReloadError,
 } from "app/common/encryption/LocalActiveDoc";
 import { EncryptionClientConfig } from "app/common/gristUrls";
 import { pickDocLocale } from "app/common/Locales";
@@ -89,7 +91,19 @@ export class CommRelay implements IEncryptionRelay {
       { ...request, snapshot: await this._send(snapshot.payload), compact: snapshot.compact } : request);
   }
 
-  /** Gets a payload of the given size by parts. */
+  public listSnapshots(): Promise<EncryptedSnapshotInfo[]> { return this._call("listEncryptedSnapshots"); }
+  public getSnapshot(actionNum: number): Promise<EncryptedSnapshotRecord> {
+    return this._call("getEncryptedSnapshot", actionNum);
+  }
+
+  public async restoreSnapshot(baseActionNum: number, keyId: string,
+    payload: Uint8Array): Promise<EncryptedPushResult> {
+    return this._call("restoreEncryptedSnapshot", baseActionNum, keyId, await this._send(payload));
+  }
+
+  public lock(reason: DocLockInfo["reason"]): Promise<void> { return this._call("lockEncryptedDoc", reason); }
+  public unlock(): Promise<void> { return this._call("unlockEncryptedDoc"); }
+
   public releaseScope(scope: string, baseActionNum: number, record?: Base64): Promise<EncryptedPushResult> {
     return this._call("releaseEncryptionScope", scope, baseActionNum, ...(record ? [record] : []));
   }
@@ -99,6 +113,17 @@ export class CommRelay implements IEncryptionRelay {
     return this._call("revokeEncryptionKeys", userIds, scope);
   }
 
+  /** A payload as the server takes it: inline if small enough, or uploaded by parts first. */
+  public async send(payload: Uint8Array): Promise<PayloadSource> {
+    return this._send(payload);
+  }
+
+  /** Calls a method of the server about this document. */
+  public call(method: string, ...args: any[]): Promise<any> {
+    return this._call(method, ...args);
+  }
+
+  /** Gets a payload of the given size by parts. */
   public async receive(size: number, fetchPart: (offset: number, length: number) => Promise<Base64>) {
     const result = new Uint8Array(size);
     for (let offset = 0; offset < size; offset += ENCRYPTED_PART_BYTES) {
@@ -208,6 +233,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   private _timer?: ReturnType<typeof setInterval>;
   // Which columns are private, as last told to the rest of the client (see _emitDocUserAction()).
   private _lastPrivacy = "";
+  private _lockOverlay?: ReturnType<typeof showLockOverlay>;
 
   private constructor(
     private _comm: Comm,
@@ -224,6 +250,8 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this._engine.terminate();
       this._comm.stopListening(this._comm, "encryptedDocAction", this._onDocAction);
       this._comm.stopListening(this._comm, "encryptedDocKeys", this._onDocKeys);
+      this._comm.stopListening(this._comm, "encryptedDocLock", this._onDocLock);
+      this._lockOverlay?.close();
       this._comm.stopListening(this._comm, "clientConnect", this._onConnect);
     });
   }
@@ -475,6 +503,59 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return (await this.listMembers()).filter(m => current && m.keyIds.includes(current.keyId));
   }
 
+  /** Whether the user can read all of the document (needed to decrypt or copy it). */
+  public get canReadAll() { return this._localDoc.canReadAll; }
+
+  /** The snapshots the server keeps (versions the document can be restored to), newest first. */
+  public async listSnapshots(): Promise<(EncryptedSnapshotInfo & { userName: string })[]> {
+    const snapshots = await this._relay.listSnapshots();
+    const members = await this.listMembers().catch(() => []);
+    return snapshots.map((s) => {
+      const member = members.find(m => m.userId === s.userId);
+      return { ...s, userName: member?.name || member?.email || "" };
+    });
+  }
+
+  /**
+   * Restores the version of the document saved in a snapshot (by an owner who can read all of
+   * it). Others see it's in progress meanwhile; then everyone reloads the document.
+   */
+  public async restoreSnapshot(actionNum: number): Promise<void> {
+    const doneLocking = lockingHere(this._docId, () => this._relay.call("renewDocLock"));
+    await this._relay.lock("restoring");
+    try {
+      await this._localDoc.restoreSnapshot(actionNum);
+    } finally {
+      await this._relay.unlock().catch(() => {});
+      doneLocking();
+    }
+    window.location.reload();
+  }
+
+  /**
+   * Makes the document a regular one, no longer end-to-end encrypted (by an owner who can read all
+   * of it): its private columns get hidden by access rules from members who couldn't read them.
+   * Every browser that has it open then reopens it.
+   */
+  public async decryptDocument(onProgress: ProgressCallback): Promise<void> {
+    await decryptDocument(this._relay, this._docId, this._localDoc, this._keyring, onProgress);
+  }
+
+  /**
+   * Copies the document (all of it, so by a member who can read all of it) into newDocId, a new
+   * encrypted document: private columns stay private, and members of the copy get the keys they
+   * held in the original.
+   */
+  public async copyTo(newDocId: string, options: { asTemplate: boolean },
+    onProgress: ProgressCallback): Promise<{ waitingMembers: string[] }> {
+    const userId = this.userId;
+    const vaultUserId = userId ? vaultIdOf({ vaultUserId: this._openResult.user.vaultUserId }) : null;
+    if (!userId || !vaultUserId) { throw new Error(t("Your account is not known to the encryption service")); }
+    return copyDocument(this._comm, newDocId, {
+      relay: this._relay, localDoc: this._localDoc, keyring: this._keyring, userId, vaultIdFor: vaultIdOf,
+    }, options, onProgress);
+  }
+
   // Makes a column or table private (see tableTarget()) to the given members, and owners
   // (including the user) who hold the document's key.
   private async _makePrivate(target: number, userIds: number[]): Promise<KeyGrantResult> {
@@ -548,6 +629,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     }, openResult);
     this._comm.listenTo(this._comm, "encryptedDocAction", this._onDocAction);
     this._comm.listenTo(this._comm, "encryptedDocKeys", this._onDocKeys);
+    this._comm.listenTo(this._comm, "encryptedDocLock", this._onDocLock);
     this._comm.listenTo(this._comm, "clientConnect", this._onConnect);
   }
 
@@ -571,6 +653,24 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     }
   };
 
+  // Someone locked the document for a while (e.g. to restore an earlier version), or unlocked it.
+  private _onDocLock = (message: CommEncryptedDocLock) => {
+    if (message.data.docId !== this._docId || this.isDisposed()) { return; }
+    if (message.data.decrypted) {
+      // It's a regular document now: it must be opened as such.
+      window.location.reload();
+      return;
+    }
+    const lock = message.data.lock;
+    if (lock && !isLockedHere(this._docId)) {
+      if (this._lockOverlay) { this._lockOverlay.update(lock); } else { this._lockOverlay = showLockOverlay(lock); }
+    } else if (!lock) {
+      this._lockOverlay?.close();
+      this._lockOverlay = undefined;
+      this._track(this._localDoc.sync());
+    }
+  };
+
   private _onDocKeys = (message: CommEncryptedDocKeys) => {
     if (message.data.docId !== this._docId || this.isDisposed()) { return; }
     this._track(this._localDoc.refreshKeys().then(() => this.keysChanged.emit()));
@@ -588,7 +688,9 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     this._comm.trackLocalWork(work).catch((e) => {
       // Work in progress fails when the document gets closed: that's expected.
       if (this.isDisposed()) { return; }
-      if (e instanceof NeedsReloadError) {
+      if (e instanceof DocRestoredError) {
+        offerReload(t("An earlier version of this document was restored: it needs reloading."));
+      } else if (e instanceof NeedsReloadError) {
         offerReload(e.message);
       } else {
         reportError(e);
@@ -735,11 +837,26 @@ class Cancellation {
   }
 }
 
+/** Thrown when the user gives up setting up their encryption keys (see ensureVaultKeys()). */
+export class SetupCancelledError extends Error {
+  constructor() { super("Encryption setup cancelled"); }
+}
+
+/** Makes sure the user set up their encryption keys, asking them to (until they did or gave up). */
+export async function ensureVaultKeys(vault: IKeyVault, purpose: "open" | "encrypt" = "open"): Promise<void> {
+  const cancellation = new Cancellation();
+  try {
+    while (!await vault.hasKeys()) { await promptKeySetup(cancellation, purpose); }
+  } finally {
+    cancellation.dispose();
+  }
+}
+
 /**
  * Shows a dialog until the user has set up their encryption keys with the key provider (or gives
  * up): once done there, they check again.
  */
-function promptKeySetup(cancellation: Cancellation): Promise<void> {
+function promptKeySetup(cancellation: Cancellation, purpose: "open" | "encrypt" = "open"): Promise<void> {
   return new Promise((resolve, reject) => {
     modal((ctl, owner) => {
       cancellation.whenCancelled.catch((e: Error) => {
@@ -748,12 +865,15 @@ function promptKeySetup(cancellation: Cancellation): Promise<void> {
       });
       return [
         cssModalTitle(t("Enable encryption")),
-        cssModalBody(t("This document is encrypted. You must enable encryption on your account to access it.")),
+        cssModalBody(purpose === "encrypt" ?
+          t("To encrypt a document, first enable encryption on your account.") :
+          t("This document is encrypted. You must enable encryption on your account to access it.")),
         cssModalButtons(
           bigPrimaryButton(t("Check again"), dom.on("click", () => { ctl.close(); resolve(); })),
           bigBasicButton(t("Cancel"), dom.on("click", () => {
             ctl.close();
-            reject(new Error(t("Encryption keys are required to open this document")));
+            reject(purpose === "encrypt" ? new SetupCancelledError() :
+              new Error(t("Encryption keys are required to open this document")));
           })),
         ),
       ];

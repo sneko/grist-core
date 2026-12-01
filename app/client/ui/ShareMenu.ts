@@ -1,4 +1,4 @@
-import { reportKeyGrant } from "app/client/encryption/EncryptionUI";
+import { copyEncryptedDocument, reportKeyGrant } from "app/client/encryption/EncryptionUI";
 import { hooks } from "app/client/Hooks";
 import { loadUserManager } from "app/client/lib/imports";
 import { makeT } from "app/client/lib/localization";
@@ -59,9 +59,10 @@ export function buildShareMenuButton(pageModel: DocPageModel): DomContents {
       return dom.domComputed(pageModel.gristDoc, (gristDoc) => {
         // (The encryption session suggests owners to accept waiting members here.)
         gristDoc?.docComm.encryption?.setReviewMembers(() => { manageUsers(doc, pageModel).catch(reportError); });
-        // The server can't copy or export encrypted documents.
+        // The server can't copy or export encrypted documents: copies are made by the browser.
         return shareButton(null, () => [
-          menuManageUsers(doc, pageModel, { last: true }),
+          menuManageUsers(doc, pageModel),
+          menuEncryptedCopy(doc, pageModel),
         ]);
       });
     } else if (doc.isSnapshot) {
@@ -197,14 +198,14 @@ async function handleSaveCopy(options: {
 }
 
 // Renders "Manage Users" menu item.
-function menuManageUsers(doc: DocInfo, pageModel: DocPageModel, options: { last?: boolean } = {}) {
+function menuManageUsers(doc: DocInfo, pageModel: DocPageModel) {
   return [
     menuItem(() => manageUsers(doc, pageModel),
       roles.canEditAccess(doc.access) ? t("Manage users") : t("Access Details"),
       dom.cls("disabled", doc.isFork),
       testId("tb-share-option"),
     ),
-    options.last ? null : menuDivider(),
+    menuDivider(),
   ];
 }
 
@@ -310,6 +311,18 @@ function menuWorkOnCopy(pageModel: DocPageModel, options?: {
       ),
     ),
   ];
+}
+
+// Copies of encrypted documents are made by the browser (see EncryptionUI.copyEncryptedDocument).
+function menuEncryptedCopy(doc: Document, pageModel: DocPageModel) {
+  const gristDoc = pageModel.gristDoc.get();
+  const encryption = gristDoc?.docComm.encryption;
+  if (!gristDoc || !encryption || !pageModel.appModel.currentValidUser) { return null; }
+  // (The last section: what comes before ends with a divider.)
+  return menuItem(() => copyEncryptedDocument(gristDoc, doc), menuIcon("Copy"), t("Duplicate document"),
+    dom.cls("disabled", !encryption.canReadAll),
+    encryption.canReadAll ? null : hoverTooltip(t("Only members who can read all of the document can copy it")),
+    testId("tb-share-option"), testId("encrypted-copy"));
 }
 
 /**

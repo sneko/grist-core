@@ -14,7 +14,7 @@ Encrypted documents are end-to-end encrypted: the server stores and relays them,
 
 The configuration is checked on startup: mistakes stop the server rather than break pages.
 
-A document is encrypted from its creation (`options.encryption = {version: 1}`): this option can't be changed afterwards through the API.
+A document is encrypted from its creation (`options.encryption = {version: 1}`), or converted later by an owner (see "Whole-document operations"): this option can't be changed through the API.
 
 ## Key providers
 
@@ -91,6 +91,16 @@ The server can't check changes, since it can't read them, and any member holding
 - **Changes must be shaped as changes**: others are skipped by every browser.
 - **The author of a change** shown in the history is the one the server recorded.
 
+## Whole-document operations
+
+These are done by an owner's browser (the server can't read the documents), locking the document meanwhile (`docLocks.ts`): other members see that it's in progress, and can't change it until it's done. Locks are kept by the doc worker serving the document, renewed by the browser holding them, and released if it goes away.
+
+- **Encrypting a regular document** (Settings › End-to-end encryption › Encrypt), by an owner who can read all of it: the members who had it open are disconnected from it and wait; the server gives the owner's browser its content, which it encrypts with a new key, for the members who enabled encryption (others get it later, as for any encrypted document). Access rules hiding columns from some members become private columns, readable by the members who could read them (the server works out who, viewing the document as each member): their values are sealed with keys of their own, in the same step. Rules depending on the content (hiding rows or cells) can't be converted: the document can't be encrypted until they're removed. Rules limiting edits are dropped (the owner is told). Documents with attachments can't be encrypted yet. The new content is prepared in a file next to the document's (`<doc>.encrypting.tmp`), then the home database records that the document is encrypted, then the file replaces the document's. Earlier versions kept by the storage (e.g. S3 versions), which have the content in clear, are deleted. Shares (e.g. published forms) are removed. See `EncryptionConversion.ts`.
+- **Making it regular again** (Settings › End-to-end encryption › Remove encryption), by an owner who can read all of it: its browser sends the decrypted content, with access rules replacing private columns (hiding them, and formulas using them, from members who couldn't read them); the server writes a regular document next to it (`<doc>.decrypting.tmp`), then updates the home database (keys forgotten), then replaces the file, and deletes earlier (encrypted) versions. Browsers that have it open reopen it.
+- If interrupted before the home database is updated, what was prepared is dropped; after, the new file is moved in place when the document is next opened (`finishPendingConversion`).
+- **Restoring an earlier version** (Document history › Snapshots), by an owner who can read all of it: the server keeps the 5 latest snapshots; the owner's browser decrypts the one to restore, encrypts it again with the current keys and private columns, and the server records it as a "restore" entry of the history, with it as its snapshot. Browsers that have the document open reload it.
+- **Duplicating** (Share › Duplicate document), by a member who can read all of it: a new encrypted document gets the content (or only the structure) under keys of its own, set up in one step with its first snapshot (`initializeEncryptedDoc`). Private columns stay private. As for regular copies, the copy's members are those of its workspace: they get the keys they held in the original (if they enabled encryption).
+
 ## What members without a column key can do
 
 Edits are checked before they're sent (`ColumnPrivacy.checkChange`): a member can't edit a private column they can't read, nor a value, a column or a table that a private formula uses (it would need recomputing by someone who can read it), nor private settings (e.g. remove a page with a saved filter of a private column: undoing it would need the filter). They get a message saying it must be changed by a member with access. Members who can read a column can set values shown locked (whose sealed value didn't check out) again.
@@ -103,7 +113,7 @@ Formulas they can't compute are "frozen" in their engine, and keep the values co
 
 Anything needing the server to read the data is hidden or refused (the client's REST API object refuses, for these documents, any call sending or fetching their data, whatever the code path):
 
-- REST API data access, webhooks, triggers and automations, the AI assistant, access rules with conditions, public sharing, and forks. The "Access Rules" page explains instead how access works in an encrypted document (keys for reading, roles for changing), lists private tables and columns with the members who can read them (leading to their settings), and the kinds of rules that aren't available;
+- REST API data access, webhooks, triggers and automations, the AI assistant, access rules with conditions, public sharing, and forks. The "Access Rules" page explains instead how access works in an encrypted document (keys for reading, roles for changing), lists private tables and columns with the members who can read them (leading to their settings), and the kinds of rules that aren't available (owners are pointed to removing encryption to use them);
 - server-side downloads, exports and imports, and attachments;
 - forms;
 - external attachment storage, and the data engine settings;
@@ -125,6 +135,8 @@ What works differently:
 - A member without a column's key can't make a snapshot right after the column became private (values are then only known in clear): members holding the key make it.
 - A member without a column's key making a snapshot passes on the sealed values they received: a modified client could pass on older ones instead (members holding the key would see older values, rather than locked ones). Members holding the key can set them again; the history and older snapshots on the server are what to recover from.
 - The server is trusted to say who the members are: a server adding an account of its own as a member would get keys given to it. It can't change which keys exist, nor which columns are private (see "What members record"). It could serve an older snapshot (with older records), as any storage could.
+- Converting a document is atomic thanks to its file being replaced once the home database is updated: if the doc worker loses its disk between the two, the document can't be opened (the window is a few milliseconds).
+- Converting a document deletes its earlier versions in the storage; copies of it made earlier (e.g. downloads, or backups outside of Grist) aren't.
 - Volatile formulas (`NOW()`, `TODAY()`...) aren't refreshed when a document is opened, only when something they depend on changes.
 
 ## Tests
@@ -132,7 +144,7 @@ What works differently:
 - `sandbox/grist/test_direct_sandbox.py`: the engine bridge, the formula lockdown and the scope monitor.
 - `test/server/lib/encryption/PyodideEngine.ts`: the engine in Pyodide.
 - `test/common/EncryptionKeys.ts`: the keys, the mock provider, and what gets encrypted.
-- `test/server/lib/encryption/LocalActiveDoc.ts`: collaboration (including the ordering of concurrent changes, changes arriving out of order, lost answers), key replacement while members edit, private columns and tables and what reveals them (summaries, filters, comments, choices), making columns public again, snapshots by members without keys, changes from modified clients, and snapshots saved with key changes, against an in-memory relay.
-- `test/server/lib/encryption/EncryptionRelay.ts`: the server side, its configuration, access checks, storage, transfers by parts, size limits, and key changes with their snapshot (and undoing them if they didn't make it to the history).
+- `test/server/lib/encryption/LocalActiveDoc.ts`: collaboration (including the ordering of concurrent changes, changes arriving out of order, lost answers), key replacement while members edit, private columns and tables and what reveals them (summaries, filters, comments, choices), making columns public again, snapshots by members without keys, changes from modified clients, snapshots saved with key changes, restoring and exporting, against an in-memory relay.
+- `test/server/lib/encryption/EncryptionRelay.ts`: the server side, its configuration, access checks, storage, transfers by parts, size limits, key changes with their snapshot (and undoing them if they didn't make it to the history), restoring, locks, and converting documents to and from encryption (including interrupted conversions).
 - `test/client/encryption/widgetPolicy.ts`: which custom widgets encrypted documents may use.
-- `test/nbrowser/EncryptedDocuments.ts`: end to end in the browser (with the `mock` provider), including private columns and tables.
+- `test/nbrowser/EncryptedDocuments.ts`: end to end in the browser (with the `mock` provider), including private columns and tables, converting, restoring and duplicating documents.

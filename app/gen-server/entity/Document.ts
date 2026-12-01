@@ -116,14 +116,16 @@ export class Document extends Resource {
   //
   // These two properties are ignored by this method.
   public updateFromProperties(props: Partial<DocumentProperties>, options: { isNew?: boolean } = {}) {
-    // End-to-end encryption is decided once and for all when a document is created: turning it
-    // off would have browsers send plaintext for a document its users believe is encrypted, and
-    // turning it on would leave the existing plaintext on the server.
+    // End-to-end encryption is chosen when a document is created, and can't be changed by updating
+    // its properties: turning it off would have browsers send plaintext for a document its users
+    // believe is encrypted, and turning it on would leave the existing plaintext on the server.
+    // Converting a document (see EncryptionConversion.ts) handles both, and bypasses this.
     const encryption = this.options?.encryption || null;
     if (props.options?.encryption !== undefined) {
       const wanted = props.options.encryption ? sanitizeEncryption(props.options.encryption) : null;
       if (!options.isNew && !isEqual(wanted, encryption)) {
-        throw new ApiError("End-to-end encryption can only be chosen when creating a document", 400);
+        throw new ApiError("End-to-end encryption can only be chosen when creating a document, or by converting it",
+          400);
       }
     }
     this._updateFromProperties(props);

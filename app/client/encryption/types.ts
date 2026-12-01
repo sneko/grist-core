@@ -3,7 +3,7 @@
  * EncryptedDocSession, and exposed as DocComm.encryption). Kept apart so that UI code can use it
  * without loading the encryption code, which only encrypted documents load.
  */
-import { EncryptionMember } from "app/common/encryption/EncryptionTypes";
+import { EncryptedSnapshotInfo, EncryptionMember } from "app/common/encryption/EncryptionTypes";
 
 import { Emitter } from "grainjs";
 
@@ -22,6 +22,8 @@ export interface IDocEncryption {
   readonly userId: number | null;
   // Emitted when keys or members change, or which columns are private.
   readonly keysChanged: Emitter;
+  /** Whether the user can read all of the document (needed to decrypt or copy it). */
+  readonly canReadAll: boolean;
   /** The scopes whose keys are needed to read a column (empty if anyone can). */
   columnScopes(tableId: string, colId: string): string[];
   /** The scope of a private column (not counting formulas reading other private columns). */
@@ -48,4 +50,14 @@ export interface IDocEncryption {
   tableScope(tableRef: number): string | null;
   getScopeAudience(scope: string): Promise<EncryptionMember[]>;
   setScopeAudience(scope: string, userIds: number[]): Promise<KeyGrantResult>;
+
+  /** The versions the document can be restored to, newest first. */
+  listSnapshots(): Promise<(EncryptedSnapshotInfo & { userName: string })[]>;
+  /** Restores a version of the document (by an owner who can read all of it). Reloads the page. */
+  restoreSnapshot(actionNum: number): Promise<void>;
+  /** Makes the document a regular one (by an owner who can read all of it). */
+  decryptDocument(onProgress: (fraction: number, step: string) => void): Promise<void>;
+  /** Copies the document into a new encrypted document. */
+  copyTo(newDocId: string, options: { asTemplate: boolean },
+    onProgress: (fraction: number, step: string) => void): Promise<{ waitingMembers: string[] }>;
 }

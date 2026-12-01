@@ -150,6 +150,13 @@ export class EncryptionStore {
     });
   }
 
+  /** Forgets all keys of a document, and which columns were private (once it's no longer encrypted). */
+  public async dropAll(manager: EntityManager, docId: string) {
+    await manager.delete(DocEncryptionKeyWrap, { docId });
+    await manager.delete(DocEncryptionKey, { docId });
+    await manager.delete(DocEncryptionScope, { docId });
+  }
+
   private async _insertWraps(manager: EntityManager, docId: string, wraps: DocKeyRecord[],
     createdBy: number | null) {
     if (wraps.length === 0) { return; }

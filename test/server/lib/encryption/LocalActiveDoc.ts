@@ -1,9 +1,11 @@
 /**
  * Tests the browser-side logic of encrypted documents: several "browsers", each with its own data
  * engine, editing one document through a relay that only ever sees ciphertext. Covers
- * collaboration, the ordering of changes, key replacement, and private columns and tables.
+ * collaboration, the ordering of changes, key replacement, private columns and tables, and restoring
+ * and exporting documents.
  */
 import { TableDataAction } from "app/common/DocActions";
+import { makeAccessRuleActions } from "app/common/encryption/AccessRulesFromPrivacy";
 import { EncryptionAccessError, isLockedCell, LOCKED_CELL } from "app/common/encryption/ColumnPrivacy";
 import {
   decryptBundle, decryptSnapshot, DocChangeBundle, encryptBundle,
@@ -953,6 +955,25 @@ describe("encryption/LocalActiveDoc", function() {
       assert.equal((await tableValues(c, "Staff"))[3].Salary[0], LOCKED_CELL);
     });
 
+    it("becomes a table hidden by access rules in a regular document", async function() {
+      const plain = await a.doc.exportPlain(makeAccessRuleActions(a.doc.docData, a.doc.privacy, a.doc.keyring,
+        relay.listMembers()));
+      const resources = plain.tables._grist_ACLResources;
+      const rules = plain.tables._grist_ACLRules;
+      const ruleFor = (colIds: string) => {
+        const resourceRef = resources[2][resources[3].colIds.indexOf(colIds)];
+        assert.equal(resources[3].tableId[resources[2].indexOf(resourceRef)], "Staff");
+        const index = rules[3].resource.indexOf(resourceRef);
+        return { formula: rules[3].aclFormula[index], permissions: rules[3].permissionsText[index] };
+      };
+      // The whole table (rows included) for those who could read it, and the column private too
+      // (with the formula using it) for those who held its key: both rules apply, as both keys did.
+      assert.deepEqual(ruleFor("*"), { formula: `user.UserID not in [${alice.userId}, ${bob.userId}]`,
+        permissions: "-CRUD" });
+      assert.deepEqual(ruleFor("Salary,Total"), { formula: `user.UserID not in [${alice.userId}, ${carol.userId}]`,
+        permissions: "-RU" });
+    });
+
     it("keeps the id of a removed private table from being reused", async function() {
       await a.doc.applyUserActions([["RemoveTable", "Staff"]]);
       await a.doc.applyUserActions([["AddTable", "Other", [{ id: "X", type: "Text", isFormula: false }]]]);
@@ -1257,6 +1278,67 @@ describe("encryption/LocalActiveDoc", function() {
       assert.deepEqual((await tableValues(b2, "Staff"))[3].Salary, [52100, 61300]);
       assert.deepEqual((await tableValues(c2, "Staff"))[3].Salary, [LOCKED_CELL, LOCKED_CELL]);
       leave(relay, b2);
+      leave(relay, c2);
+    });
+
+    it("lets owners restore an earlier version, which every browser reloads", async function() {
+      await a.doc.saveSnapshot();
+      const earlier = relay.head;
+      await a.doc.applyUserActions([["BulkUpdateRecord", "Staff", [1, 2], { Name: ["Ann", "Benny"], Salary: [1, 2] }]]);
+      await b.doc.sync();
+      assert.deepEqual((await tableValues(b, "Staff"))[3].Name, ["Ann", "Benny"]);
+      // Only owners.
+      await assert.isRejected(b.doc.restoreSnapshot(earlier), /Only owners can restore/);
+      await a.doc.restoreSnapshot(earlier);
+      // The document is replaced: browsers that have it open must reopen it.
+      await assert.isRejected(b.doc.sync(), /earlier version of this document was restored/);
+      await assert.isRejected(a.doc.fetchTable("Staff"), /closed/);
+      assert.deepEqual(relay.actions[relay.actions.length - 1].kind, "restore");
+      a = await join(relay, alice);
+      b = await join(relay, bob);
+      assert.deepEqual((await tableValues(a, "Staff"))[3], { Name: ["Ana", "Ben"], Salary: [52100, 61300],
+        manualSort: [1, 2] });
+      assert.deepEqual((await tableValues(b, "Staff"))[3].Salary, [52100, 61300]);
+      // Still private, under the current keys.
+      assert.notInclude(await readableWithDocKey(relay), "61300");
+      // And it goes on from there.
+      await b.doc.applyUserActions([["UpdateRecord", "Staff", 2, { Name: "Benjamin" }]]);
+      await a.doc.sync();
+      assert.deepEqual((await tableValues(a, "Staff"))[3].Name, ["Ana", "Benjamin"]);
+    });
+
+    it("exports the whole document, with extra changes that aren't applied", async function() {
+      const content = await a.doc.exportPlain([
+        () => [["AddRecord", "_grist_ACLResources", null, { tableId: "Staff", colIds: "Salary" }]],
+        previous => [["AddRecord", "_grist_ACLRules", null, {
+          resource: previous[0], aclFormula: "user.UserID not in [1, 2]", permissionsText: "-RU", rulePos: 1,
+        }]],
+      ]);
+      assert.equal(content.actionNum, relay.head);
+      assert.deepEqual(content.tables.Staff[3].Salary, [52100, 61300]);
+      const rules = content.tables._grist_ACLRules;
+      const index = rules[3].aclFormula.indexOf("user.UserID not in [1, 2]");
+      assert.isAbove(index, -1);
+      assert.include(String(rules[3].aclFormulaParsed[index]), "NotIn");
+      // Not applied to the document.
+      assert.notInclude((await tableValues(a, "_grist_ACLRules"))[3].aclFormula, "user.UserID not in [1, 2]");
+      // Making the document regular again: private columns get access rules for those who could
+      // read them.
+      const members = relay.listMembers();
+      const plain = await a.doc.exportPlain(makeAccessRuleActions(a.doc.docData, a.doc.privacy, a.doc.keyring,
+        members));
+      const resources = plain.tables._grist_ACLResources;
+      const resourceRef = resources[2][resources[3].colIds.indexOf("Salary")];
+      assert.equal(resources[3].tableId[resources[2].indexOf(resourceRef)], "Staff");
+      const aclRules = plain.tables._grist_ACLRules;
+      const ruleIndex = aclRules[3].resource.indexOf(resourceRef);
+      assert.equal(aclRules[3].aclFormula[ruleIndex], `user.UserID not in [${alice.userId}, ${bob.userId}]`);
+      assert.equal(aclRules[3].permissionsText[ruleIndex], "-RU");
+      assert.include(String(aclRules[3].aclFormulaParsed[ruleIndex]), "NotIn");
+
+      // Only for members who can read everything.
+      const c2 = await join(relay, carol);
+      await assert.isRejected(c2.doc.exportPlain(), /can read everything/);
       leave(relay, c2);
     });
   });

@@ -13,7 +13,7 @@
  */
 import { ApiError } from "app/common/ApiError";
 import {
-  Base64, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedSnapshotRecord, PayloadSource,
+  Base64, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedSnapshotInfo, EncryptedSnapshotRecord, PayloadSource,
 } from "app/common/encryption/EncryptionTypes";
 import { IDocStorageManager } from "app/server/lib/IDocStorageManager";
 import log from "app/server/lib/log";
@@ -22,6 +22,7 @@ import { OpenMode, SQLiteDB } from "app/server/lib/SQLiteDB";
 import * as crypto from "crypto";
 
 import { Mutex } from "async-mutex";
+import * as fse from "fs-extra";
 
 // How many snapshots to keep. Changes up to the oldest one kept are deleted: older states remain
 // available in the storage manager's own snapshots of the file (when it keeps any).
@@ -65,6 +66,13 @@ const CREATE_TABLES = `
   );
 `;
 
+// Documents being converted to or from encryption are prepared in a file next to theirs, with
+// one of these suffixes, while being written (".tmp"), then once complete. See
+// finishPendingConversion().
+export const ENCRYPTING_SUFFIX = ".encrypting";
+export const DECRYPTING_SUFFIX = ".decrypting";
+export const INCOMPLETE_SUFFIX = ".tmp";
+
 export type AppendResult =
   { accepted: true, action: EncryptedActionRecord } |
   { accepted: false, head: number };
@@ -72,7 +80,8 @@ export type AppendResult =
 export type { PayloadSource };
 
 /**
- * One open document file. Use only through EncryptedDocStorage.withDoc().
+ * One open document file. Use only through EncryptedDocStorage.withDoc() (or for a document being
+ * converted, see EncryptionConversion.ts).
  */
 export class EncryptedDocFile {
   /** Opens (or creates) a file holding an encrypted document. */
@@ -122,6 +131,23 @@ export class EncryptedDocFile {
     const row = await this.db.get(
       "SELECT actionNum, keyId, length(payload) AS size, timeMs FROM _gristsys_EncryptedSnapshots " +
       "ORDER BY actionNum DESC LIMIT 1");
+    if (!row) { return null; }
+    const payload = row.size <= MAX_INLINE_BYTES ? await this.readSnapshot(row.actionNum, 0, row.size) : "";
+    return { actionNum: row.actionNum, keyId: row.keyId, payload, size: row.size, timeMs: row.timeMs };
+  }
+
+  /** The snapshots kept, newest first. */
+  public async listSnapshots(): Promise<EncryptedSnapshotInfo[]> {
+    return this.db.all(
+      "SELECT actionNum, keyId, length(payload) AS size, userId, timeMs FROM _gristsys_EncryptedSnapshots " +
+      "ORDER BY actionNum DESC") as Promise<EncryptedSnapshotInfo[]>;
+  }
+
+  /** A snapshot, with its payload included only if it's small enough (as getLatestSnapshot()). */
+  public async getSnapshot(actionNum: number): Promise<EncryptedSnapshotRecord | null> {
+    const row = await this.db.get(
+      "SELECT actionNum, keyId, length(payload) AS size, timeMs FROM _gristsys_EncryptedSnapshots " +
+      "WHERE actionNum = ?", actionNum);
     if (!row) { return null; }
     const payload = row.size <= MAX_INLINE_BYTES ? await this.readSnapshot(row.actionNum, 0, row.size) : "";
     return { actionNum: row.actionNum, keyId: row.keyId, payload, size: row.size, timeMs: row.timeMs };
@@ -291,9 +317,19 @@ export class EncryptedDocStorage {
     await Promise.all([...this._files.keys()].map(docId => this._closeFile(docId)));
   }
 
+  /** Closes a document's file now (e.g. before it gets replaced), once done with its current use. */
+  public async closeDoc(docId: string) {
+    await this._closeFile(docId);
+  }
+
   private async _openFile(docId: string): Promise<EncryptedDocFile> {
     await this._storageManager.prepareLocalDoc(docId);
-    return EncryptedDocFile.open(this._storageManager.getPath(docId));
+    const path = this._storageManager.getPath(docId);
+    // It may have just been encrypted, without its new content in place yet.
+    if (await finishPendingConversion(path, { encrypted: true })) {
+      this._storageManager.markAsChanged(docId, "edit");
+    }
+    return EncryptedDocFile.open(path);
   }
 
   private async _closeFile(docId: string) {
@@ -309,6 +345,25 @@ export class EncryptedDocStorage {
       await this._storageManager.closeDocument(docId);
     });
   }
+}
+
+/**
+ * Documents get converted to (or from) encryption by preparing their new content in a file next
+ * to theirs (with ENCRYPTING_SUFFIX or DECRYPTING_SUFFIX), completed before the home database
+ * says the document is (or isn't) encrypted, and then moved in place. If something interrupted
+ * that, this finishes it (or drops what was prepared, if the home database wasn't updated), given
+ * whether the document is encrypted now. Returns whether the document's file got replaced.
+ */
+export async function finishPendingConversion(path: string, options: { encrypted: boolean }): Promise<boolean> {
+  const done = path + (options.encrypted ? ENCRYPTING_SUFFIX : DECRYPTING_SUFFIX);
+  const abandoned = path + (options.encrypted ? DECRYPTING_SUFFIX : ENCRYPTING_SUFFIX);
+  for (const leftover of [abandoned, abandoned + INCOMPLETE_SUFFIX, done + INCOMPLETE_SUFFIX]) {
+    await fse.remove(leftover);
+  }
+  if (!await fse.pathExists(done)) { return false; }
+  log.warn(`EncryptedDocStorage: finishing the conversion of ${path} (${options.encrypted ? "en" : "de"}crypted)`);
+  await fse.move(done, path, { overwrite: true });
+  return true;
 }
 
 function toActionRecord(row: any): EncryptedActionRecord {

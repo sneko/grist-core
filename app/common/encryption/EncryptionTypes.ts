@@ -86,11 +86,13 @@ export const ENCRYPTED_PART_BYTES = 8 * 1024 * 1024;
  * An entry of the document's history, as stored and relayed by the server:
  *  - "change": a change, encrypted with the document key keyId;
  *  - "key": the creation of a new key keyId (e.g. after the previous one of its scope got
- *    retired), with no payload. Entries after it use the new key.
+ *    retired), with no payload. Entries after it use the new key;
+ *  - "restore": the document's content was replaced (with an earlier version of it): it's the
+ *    snapshot saved with this entry, encrypted with keyId. No payload.
  */
 export interface EncryptedActionRecord {
   actionNum: number;     // Position in the document's history, starting at 1.
-  kind: "change" | "key";
+  kind: "change" | "key" | "restore";
   keyId: string;
   payload: Base64;       // Encrypted marshalled DocChangeBundle (empty for "key" entries).
   userId: number | null; // Who pushed it (as identified by the server).
@@ -106,6 +108,15 @@ export interface EncryptedSnapshotRecord {
   payload: Base64;
   size: number;
   timeMs: number;
+}
+
+/** A snapshot kept by the server (without its payload), e.g. to restore it. */
+export interface EncryptedSnapshotInfo {
+  actionNum: number;
+  keyId: string;
+  size: number;
+  userId: number | null;    // Who saved it.
+  timeMs: number;           // When it was saved.
 }
 
 /** A payload as given to the server: inline, or uploaded by parts first (beginEncryptedUpload). */
@@ -242,6 +253,27 @@ export interface NewKeyRequest {
 export interface EncryptedActionMessage {
   docId: string;
   action: EncryptedActionRecord;
+}
+
+/**
+ * Why a document is locked by a member for a while (others can't change it meanwhile):
+ *  - "encrypting", "decrypting": the document is being converted to or from encryption;
+ *  - "restoring": an earlier version of the document is being restored.
+ */
+export interface DocLockInfo {
+  reason: "encrypting" | "decrypting" | "restoring";
+  userName: string;
+}
+
+/**
+ * Broadcast to browsers that have an encrypted document open when it gets locked (`lock` set),
+ * unlocked (`lock` null), or when it stopped being encrypted (`decrypted` set: it must be opened
+ * again, as a regular document).
+ */
+export interface EncryptedLockMessage {
+  docId: string;
+  lock: DocLockInfo | null;
+  decrypted?: boolean;
 }
 
 /** Broadcast when keys change, e.g. so that a member waiting for a key can proceed. */
