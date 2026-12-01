@@ -125,8 +125,7 @@ export class DocSettingsPage extends Disposable {
           ),
           disabled: isDocOwner ? false : t("Only available to document owners"),
         }),
-        // (Suggestions to encrypted documents are made in members' browsers: not available yet.)
-        (!isFork && !isEncrypted) ? SectionItem({
+        !isFork ? SectionItem({
           id: "acceptProposals",
           name: [t("Suggestions"), betaTag(t("experiment"), { style: "margin-left: 4px;" })],
           description: withInfoTooltip(

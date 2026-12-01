@@ -18,6 +18,7 @@ import { labeledSquareCheckbox } from "app/client/ui2018/checkbox";
 import { colors, testId, theme } from "app/client/ui2018/cssVars";
 import { icon } from "app/client/ui2018/icons";
 import { confirmModal, cssModalBody, cssModalButtons, cssModalTitle, modal, saveModal } from "app/client/ui2018/modals";
+import { UserAction } from "app/common/DocActions";
 import { EncryptionMember } from "app/common/encryption/EncryptionTypes";
 import { EncryptionClientConfig } from "app/common/gristUrls";
 import { getGristConfig } from "app/common/urlUtils";
@@ -649,6 +650,118 @@ const cssSnapshot = styled("div", `
 
 const cssSnapshotDetails = styled("div", `
   color: ${theme.lightText};
+`);
+
+/**
+ * While suggesting changes to an encrypted document (members who can't edit it, when it accepts
+ * suggestions): sends them, with a description.
+ */
+export function sendSuggestion(gristDoc: GristDoc) {
+  const encryption = getEncryption(gristDoc);
+  if (!encryption) { return; }
+  if (encryption.pendingSuggestionCount === 0) {
+    reportWarning(t("Make your changes first: they'll be sent as a suggestion."));
+    return;
+  }
+  saveModal((ctl, owner) => {
+    const desc = Observable.create(owner, "");
+    return {
+      title: t("Send your suggestion"),
+      body: [
+        cssModalHint(t(`Your changes ({{count}}) are sent to the members who can edit this document, who may apply them. They're undone here meanwhile.`, { count: encryption.pendingSuggestionCount })),
+        cssTextArea(dom.prop("value", desc), dom.on("input", (e, elem) => desc.set(elem.value)),
+          { placeholder: t("What do you suggest, and why? (optional)") }, testId("suggestion-desc")),
+      ],
+      saveLabel: t("Send"),
+      saveFunc: async () => {
+        await encryption.submitSuggestion(desc.get().trim());
+        reportSuccess(t("Suggestion sent."));
+      },
+    };
+  });
+}
+
+export function discardSuggestion(gristDoc: GristDoc) {
+  const encryption = getEncryption(gristDoc);
+  if (!encryption) { return; }
+  confirmModal(t("Discard your changes?"), t("Discard"),
+    () => encryption.discardSuggestion(),
+    { explanation: t("The changes you made (not sent as a suggestion yet) will be undone.") });
+}
+
+/** For members who can edit an encrypted document: the suggestions waiting, to apply or dismiss. */
+export function showSuggestions(gristDoc: GristDoc) {
+  const encryption = getEncryption(gristDoc);
+  if (!encryption) { return; }
+  modal((ctl, owner) => {
+    const version = Observable.create(owner, 0);
+    owner.autoDispose(encryption.suggestionsChanged.addListener(() => version.set(version.get() + 1)));
+    const handle = (action: () => Promise<void>) => () => {
+      action().then(() => version.set(version.get() + 1)).catch(reportError);
+    };
+    return [
+      cssModalTitle(t("Suggestions"), testId("suggestions")),
+      cssModalBody(
+        dom.domComputed(version, () => domAsync(encryption.listSuggestions().then(list => list.length === 0 ?
+          cssModalHint(t("There are no suggestions waiting.")) :
+          list.map(s => cssSuggestion(
+            dom("div",
+              dom("b", s.userName || t("A member")), " · ", new Date(s.timeMs).toLocaleString(),
+            ),
+            s.desc ? dom("div", s.desc, testId("suggestion-text")) : null,
+            cssSnapshotDetails(describeUserActions(s.userActions)),
+            cssSuggestionButtons(
+              encryption.canEdit ? primaryButton(t("Apply"),
+                dom.on("click", handle(() => encryption.applySuggestion(s.id))), testId("suggestion-apply")) : null,
+              basicButton(encryption.canEdit ? t("Dismiss") : t("Withdraw"),
+                dom.on("click", handle(() => encryption.dismissSuggestion(s.id))), testId("suggestion-dismiss")),
+            ),
+            testId("suggestion"),
+          ))))),
+      ),
+      cssModalButtons(basicButton(t("Close"), dom.on("click", () => ctl.close()))),
+    ];
+  });
+}
+
+/** A short description of what user actions do (e.g. for suggestions). */
+export function describeUserActions(actions: UserAction[]): string {
+  const counts = new Map<string, number>();
+  for (const action of actions) {
+    const [name, tableId] = action as [string, string];
+    const rows = Array.isArray(action[2]) ? action[2].length : 1;
+    const label = typeof tableId === "string" && !tableId.startsWith("_grist") ?
+      `${name.replace(/^Bulk/, "")} (${tableId})` : name.replace(/^Bulk/, "");
+    counts.set(label, (counts.get(label) || 0) + rows);
+  }
+  return [...counts.entries()].map(([label, n]) => n > 1 ? `${label} × ${n}` : label).join(", ");
+}
+
+const cssTextArea = styled("textarea", `
+  width: 100%;
+  min-height: 80px;
+  margin-top: 8px;
+  padding: 8px;
+  border-radius: 3px;
+  border: 1px solid ${theme.inputBorder};
+  background-color: ${theme.inputBg};
+  color: ${theme.inputFg};
+`);
+
+const cssSuggestion = styled("div", `
+  padding: 8px 0;
+  border-bottom: 1px solid ${theme.pagePanelsBorder};
+  & > div { margin: 4px 0; }
+`);
+
+const cssSuggestionButtons = styled("div", `
+  display: flex;
+  gap: 8px;
+`);
+
+// A hint in a dialog (aligned with the dialog's content).
+const cssModalHint = styled(cssHint, `
+  margin: 0 0 8px 0;
 `);
 
 const cssWaitingAnswers = styled("div.viewsection_alert", `

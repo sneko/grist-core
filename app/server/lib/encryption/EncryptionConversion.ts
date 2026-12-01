@@ -284,6 +284,7 @@ export class EncryptionConversion {
     await this._relay.authorizeConversion(client, docId);
     const lock = this._relay.lock(client, docId, "decrypting", { onRelease: () => this._dropDecrypting(docId) });
     try {
+      await this._assertNoSuggestions(docId);
       const stagingPath = this._storageManager.getPath(docId) + DECRYPTING_SUFFIX + INCOMPLETE_SUFFIX;
       await fse.remove(stagingPath);
       const staging = new DocStorage(pathOnly(stagingPath), docId);
@@ -326,6 +327,7 @@ export class EncryptionConversion {
     if (await this._relay.countInbox(docId) > 0) {
       throw new ApiError("Answers to forms arrived meanwhile: please try again", 409);
     }
+    await this._assertNoSuggestions(docId);
     const payload = unmarshalValue(await gunzip(await this._relay.takePayload(client, docId, source)));
     const tables: { [tableId: string]: TableDataAction } = payload?.tables;
     if (!tables || typeof tables !== "object" || !tables._grist_Tables || !tables._grist_Tables_column) {
@@ -517,6 +519,14 @@ export class EncryptionConversion {
     }
     state.lock.renew?.();
     return state;
+  }
+
+  // Suggestions waiting would be lost with the encrypted file (regular documents keep theirs
+  // differently): they must be applied or dismissed first.
+  private async _assertNoSuggestions(docId: string) {
+    if (await this._relay.countSuggestions(docId) > 0) {
+      throw new ApiError("Suggestions are waiting: apply or dismiss them first (Tools › Suggestions)", 409);
+    }
   }
 
   private async _dropEncrypting(docId: string) {

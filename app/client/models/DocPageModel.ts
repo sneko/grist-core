@@ -530,6 +530,7 @@ contact the document owners to attempt a document recovery. [{{error}}]", { erro
     const encrypted = isEncryptedDoc(doc) ? await loadEncryption().then(m =>
       m.EncryptedDocSession.open(comm, doc.id, encryptionConfig!, {
         isCancelled: () => flow.isCancelled,
+        canSuggest: Boolean(doc.options?.proposedChanges?.acceptProposals),
       })).finally(() => { if (!this.isDisposed()) { this.openingEncrypted.set(false); } }) : null;
     // The flow owns the session until the DocComm takes it over.
     if (encrypted) { flow.autoDispose(encrypted.session); }
@@ -773,8 +774,10 @@ function buildDocInfo(doc: Document, mode: OpenDocMode | undefined): DocInfo {
   if (isEncryptedDoc(doc)) { openMode = "default"; }
   const isPreFork = openMode === "fork";
   const isTemplate = type === DOCTYPE_TEMPLATE && (isFork || isPreFork);
-  // A document can be held read-only whatever the access level, so check both.
-  const isEditable = !isSnapshot && ((canEdit(doc.access) && !doc.readOnlyReason) || isPreFork);
+  // A document can be held read-only whatever the access level, so check both. (Members who can
+  // suggest changes to an encrypted document make them in place, see LocalActiveDoc.)
+  const isEditable = !isSnapshot && ((canEdit(doc.access) && !doc.readOnlyReason) || isPreFork ||
+    (isEncryptedDoc(doc) && shouldSuggest));
   return {
     ...doc,
     isFork,

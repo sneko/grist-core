@@ -1,4 +1,6 @@
-import { copyEncryptedDocument, reportKeyGrant } from "app/client/encryption/EncryptionUI";
+import {
+  copyEncryptedDocument, discardSuggestion, reportKeyGrant, sendSuggestion, showSuggestions,
+} from "app/client/encryption/EncryptionUI";
 import { downloadSection, LocalExportFormat } from "app/client/encryption/localExport";
 import { hooks } from "app/client/Hooks";
 import { loadUserManager } from "app/client/lib/imports";
@@ -60,6 +62,16 @@ export function buildShareMenuButton(pageModel: DocPageModel): DomContents {
       return dom.domComputed(pageModel.gristDoc, (gristDoc) => {
         // (The encryption session suggests owners to accept waiting members here.)
         gristDoc?.docComm.encryption?.setReviewMembers(() => { manageUsers(doc, pageModel).catch(reportError); });
+        if (gristDoc?.docComm.encryption?.isSuggesting) {
+          // Changes are suggestions: they're sent (or discarded) from here.
+          return shareButton(t("Send suggestion"), () => [
+            menuItem(() => sendSuggestion(gristDoc), t("Send suggestion"), testId("tb-share-option")),
+            menuItem(() => discardSuggestion(gristDoc), t("Discard my changes"), testId("tb-share-option")),
+            menuItem(() => showSuggestions(gristDoc), t("My suggestions waiting"), testId("tb-share-option")),
+            menuManageUsers(doc, pageModel),
+            menuLocalExports(pageModel),
+          ], { buttonAction: () => sendSuggestion(gristDoc) });
+        }
         // The server can't copy or export encrypted documents: exports are made by the browser.
         return shareButton(null, () => [
           menuManageUsers(doc, pageModel),

@@ -33,6 +33,7 @@ import { cssModalBody, cssModalButtons, cssModalTitle, modal } from "app/client/
 import { ActiveDocAPI } from "app/common/ActiveDocAPI";
 import {
   CommEncryptedDocAction, CommEncryptedDocInbox, CommEncryptedDocKeys, CommEncryptedDocLock,
+  CommEncryptedDocSuggestions,
 } from "app/common/CommTypes";
 import { CellValue } from "app/common/DocActions";
 import { OpenLocalDocResult } from "app/common/DocListAPI";
@@ -46,8 +47,8 @@ import {
 } from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, DocKeyRecord, DocLockInfo, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult,
-  EncryptionMember, makeColumnScope, makeKeyId, NewKeyRequest, PayloadSource, tableTarget,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptedSuggestion,
+  EncryptionKeysResult, EncryptionMember, makeColumnScope, makeKeyId, NewKeyRequest, PayloadSource, tableTarget,
 } from "app/common/encryption/EncryptionTypes";
 import {
   buildFormSpec, getFormScopes, getFormShareOptions, getPublishedForms, readFormAnswers,
@@ -55,6 +56,7 @@ import {
 import { Keyring } from "app/common/encryption/Keyring";
 import {
   DocRestoredError, IEncryptionRelay, InvalidChange, LocalActiveDoc, LocalDocUserAction, NeedsReloadError,
+  SuggestionInfo,
 } from "app/common/encryption/LocalActiveDoc";
 import { addParsedTables, parseFileLocally } from "app/common/encryption/LocalImport";
 import { EncryptionClientConfig } from "app/common/gristUrls";
@@ -141,6 +143,13 @@ export class CommRelay implements IEncryptionRelay {
     return this._call("restoreEncryptedSnapshot", baseActionNum, keyId, await this._send(payload));
   }
 
+  public submitSuggestion(keyId: string, payload: Base64): Promise<number> {
+    return this._call("submitEncryptedSuggestion", keyId, payload);
+  }
+
+  public listSuggestions(): Promise<EncryptedSuggestion[]> { return this._call("listEncryptedSuggestions"); }
+  public resolveSuggestion(id: number): Promise<void> { return this._call("resolveEncryptedSuggestion", id); }
+
   public lock(reason: DocLockInfo["reason"]): Promise<void> { return this._call("lockEncryptedDoc", reason); }
   public unlock(): Promise<void> { return this._call("unlockEncryptedDoc"); }
 
@@ -208,7 +217,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
    * access). Returns the session, and what the rest of the client expects from opening a doc.
    */
   public static async open(comm: Comm, docId: string, config: EncryptionClientConfig,
-    options: { isCancelled?: () => boolean } = {},
+    options: { isCancelled?: () => boolean, canSuggest?: boolean } = {},
   ): Promise<{ session: EncryptedDocSession, openResponse: OpenLocalDocResult }> {
     const relay = new CommRelay(comm, docId);
     const cancellation = new Cancellation(options.isCancelled);
@@ -251,7 +260,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       timings.step("wait for engine (Pyodide, started first)", engine.startTimings);
       cancellation.check();
       session = new EncryptedDocSession(comm, docId, relay, keyring, engine, openResult);
-      await session._open(openResult, step => timings.step(step));
+      await session._open(openResult, Boolean(options.canSuggest), step => timings.step(step));
       cancellation.check();
       const openResponse = await session._makeOpenResponse(openResult);
       timings.step("prepare for display");
@@ -278,6 +287,8 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   public readonly keysChanged = this.autoDispose(new Emitter());
   // Emitted when answers to forms arrive, get added, or can't be (see getWaitingAnswers()).
   public readonly inboxChanged = this.autoDispose(new Emitter());
+  // Emitted when suggestions are added or handled, or when changes are made while suggesting.
+  public readonly suggestionsChanged = this.autoDispose(new Emitter());
 
   private _reviewMembers?: () => void;
   private _localDoc: LocalActiveDoc;
@@ -315,6 +326,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       this._comm.stopListening(this._comm, "encryptedDocKeys", this._onDocKeys);
       this._comm.stopListening(this._comm, "encryptedDocLock", this._onDocLock);
       this._comm.stopListening(this._comm, "encryptedDocInbox", this._onInbox);
+      this._comm.stopListening(this._comm, "encryptedDocSuggestions", this._onSuggestions);
       if (this._formSyncTimer) { clearTimeout(this._formSyncTimer); }
       this._lockOverlay?.close();
       this._comm.stopListening(this._comm, "clientConnect", this._onConnect);
@@ -746,6 +758,37 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   /** Whether the user can read all of the document (needed to decrypt or copy it). */
   public get canReadAll() { return this._localDoc.canReadAll; }
 
+  /** Whether the user's changes are suggestions (they can't edit the document, but may suggest). */
+  public get isSuggesting() { return this._localDoc.isSuggesting; }
+  public get pendingSuggestionCount() { return this._localDoc.pendingSuggestionCount; }
+
+  public async submitSuggestion(desc: string): Promise<void> {
+    await this._localDoc.submitSuggestion(desc);
+    this.suggestionsChanged.emit();
+  }
+
+  public async discardSuggestion(): Promise<void> {
+    await this._localDoc.discardSuggestion();
+    this.suggestionsChanged.emit();
+  }
+
+  public async listSuggestions(): Promise<(SuggestionInfo & { userName: string })[]> {
+    const suggestions = await this._localDoc.listSuggestions();
+    const members = await this.listMembers().catch(() => []);
+    return suggestions.map((s) => {
+      const member = members.find(m => m.userId === s.userId);
+      return { ...s, userName: member?.name || member?.email || "" };
+    });
+  }
+
+  public async applySuggestion(id: number): Promise<void> {
+    await this._localDoc.applySuggestion(id);
+  }
+
+  public async dismissSuggestion(id: number): Promise<void> {
+    await this._localDoc.dismissSuggestion(id);
+  }
+
   /** The snapshots the server keeps (versions the document can be restored to), newest first. */
   public async listSnapshots(): Promise<(EncryptedSnapshotInfo & { userName: string })[]> {
     const snapshots = await this._relay.listSnapshots();
@@ -874,7 +917,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     return { data: await decryptFile(this._keyring, ref, ciphertext), fileName: record.fileName };
   }
 
-  private async _open(openResult: EncryptedDocOpenResult, onOpenStep: (step: string) => void) {
+  private async _open(openResult: EncryptedDocOpenResult, canSuggest: boolean, onOpenStep: (step: string) => void) {
     const user = openResult.user;
     this._localDoc = await LocalActiveDoc.open({
       engine: this._engine,
@@ -883,6 +926,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       engineUser: makeUser(openResult).toJSON(),
       userName: user.email || "",
       canEdit: openResult.access === "owners" || openResult.access === "editors",
+      canSuggest,
       onDocUserAction: action => this._emitDocUserAction(action),
       vaultIdFor: vaultIdOf,
       newDocSettings: (openResult.access === "owners") ? {
@@ -906,6 +950,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     this._comm.listenTo(this._comm, "encryptedDocKeys", this._onDocKeys);
     this._comm.listenTo(this._comm, "encryptedDocLock", this._onDocLock);
     this._comm.listenTo(this._comm, "encryptedDocInbox", this._onInbox);
+    this._comm.listenTo(this._comm, "encryptedDocSuggestions", this._onSuggestions);
     this._comm.listenTo(this._comm, "clientConnect", this._onConnect);
   }
 
@@ -927,6 +972,11 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     } else {
       this._track(this._localDoc.receiveAction(message.data.action));
     }
+  };
+
+  private _onSuggestions = (message: CommEncryptedDocSuggestions) => {
+    if (message.data.docId !== this._docId || this.isDisposed()) { return; }
+    this.suggestionsChanged.emit();
   };
 
   private _onInbox = (message: CommEncryptedDocInbox) => {
@@ -1064,6 +1114,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   }
 
   private _emitDocUserAction(action: LocalDocUserAction) {
+    if (this._localDoc?.isSuggesting) { setTimeout(() => this.suggestionsChanged.emit(), 0); }
     if (action.fromSelf && this._localDoc && getPublishedForms(this._localDoc.docData).length > 0) {
       this._syncFormsSoon();
     }

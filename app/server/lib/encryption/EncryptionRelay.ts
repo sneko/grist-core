@@ -20,7 +20,10 @@
  *    (see docLocks.ts, also used to convert documents, see EncryptionConversion.ts);
  *  - publishEncryptedForm and the encrypted-forms endpoints (see addFormEndpoints) serve forms to
  *    whoever has their link and keep their encrypted answers in an inbox, which members' browsers
- *    add to the document (see EncryptedForms.ts).
+ *    add to the document (see EncryptedForms.ts);
+ *  - submitEncryptedSuggestion, listEncryptedSuggestions and resolveEncryptedSuggestion keep
+ *    changes suggested by members who can't edit the document, encrypted, until a member who can
+ *    applies or dismisses them.
  *
  * Access is checked on every call, against the document's regular permissions: viewers can read,
  * editors holding the document key can also write. Keys can only be given out by owners holding
@@ -31,7 +34,8 @@ import { ApiError } from "app/common/ApiError";
 import { CommEncryptionMessage } from "app/common/CommTypes";
 import {
   Base64, DOC_SCOPE, DocKeyRecord, DocLockInfo, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptionKeysResult,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptedSuggestion,
+  EncryptionKeysResult,
   EncryptionMember, isColumnScope, isEncryptedDoc, isValidTarget, NewKeyRequest, targetTableRef,
 } from "app/common/encryption/EncryptionTypes";
 import { Features } from "app/common/Features";
@@ -62,6 +66,8 @@ import type { EncryptionConversion } from "app/server/lib/encryption/EncryptionC
 // limit is 100MB). Bigger snapshots and files go by parts (see beginEncryptedUpload).
 const MAX_PAYLOAD_LENGTH = 90e6;
 const MAX_KEY_LENGTH = 64 * 1024;
+// Suggestions waiting to be handled, at most, per document.
+const MAX_SUGGESTIONS = 1000;
 
 type Role = "viewers" | "editors" | "owners";
 
@@ -194,6 +200,11 @@ export class EncryptionRelay {
       dropEncryptedInbox: (client: Client, docId: string, ids: number[]) => this.dropInbox(client, docId, ids),
       fetchEncryptedInboxFile: (client: Client, docId: string, fileId: string, offset: number, length: number) =>
         this.fetchInboxFile(client, docId, fileId, offset, length),
+      submitEncryptedSuggestion: (client: Client, docId: string, keyId: string, payload: Base64) =>
+        this.submitSuggestion(client, docId, keyId, payload),
+      listEncryptedSuggestions: (client: Client, docId: string) => this.listSuggestions(client, docId),
+      resolveEncryptedSuggestion: (client: Client, docId: string, id: number) =>
+        this.resolveSuggestion(client, docId, id),
       beginEncryptedUpload: (client: Client, docId: string) => this.beginUpload(client, docId),
       appendEncryptedUpload: (client: Client, docId: string, uploadId: string, seq: number, chunk: Base64) =>
         this.appendUpload(client, docId, uploadId, seq, chunk),
@@ -761,6 +772,61 @@ export class EncryptionRelay {
     }));
   }
 
+  /**
+   * Stores changes suggested by a member (see EncryptedSuggestion), for documents that accept
+   * suggestions (or from members who can edit them). Members who can edit the document are told.
+   */
+  public async submitSuggestion(client: Client, docId: string, keyId: string, payload: Base64): Promise<number> {
+    const auth = await this._authorize(client, docId, "viewers");
+    checkPayload(payload);
+    const userId = this._requireUserId(client);
+    this._assertUnlocked(client, docId);
+    const access = auth.getCachedAuth().access;
+    const accepts = Boolean((auth.getCachedAuth().cachedDoc as any)?.options?.proposedChanges?.acceptProposals);
+    if (access === "viewers" && !accepts) {
+      throw new ApiError("This document doesn't accept suggestions", 403);
+    }
+    const docKey = await this._keys.getCurrentKey(docId, DOC_SCOPE);
+    if (docKey?.keyId !== keyId) { throw new ApiError("Suggestions must use the current document key", 409); }
+    await this._requireHolder(docId, userId, keyId);
+    const id = await this._storage.withDoc(docId, { write: true }, async (file) => {
+      // (Again with the file held: suggestions waiting when encryption is removed would be lost.)
+      this._assertUnlocked(client, docId);
+      await this._checkSize(auth, file, payload.length);
+      if (await file.countSuggestions() >= MAX_SUGGESTIONS) {
+        throw new ApiError("This document has too many suggestions waiting: please try again later", 429);
+      }
+      return file.addSuggestion(keyId, payload, userId);
+    });
+    this._broadcast(docId, null, { type: "encryptedDocSuggestions", data: { docId } });
+    return id;
+  }
+
+  /** Suggestions waiting: all of them for members who can edit, their own for others. */
+  public async listSuggestions(client: Client, docId: string): Promise<EncryptedSuggestion[]> {
+    const auth = await this._authorize(client, docId, "viewers");
+    const userId = this._requireUserId(client);
+    const canEdit = auth.getCachedAuth().access !== "viewers";
+    return this._storage.withDoc(docId, { write: false }, file => file.getSuggestions(canEdit ? {} : { userId }));
+  }
+
+  /** Removes a suggestion, once applied or dismissed (by a member who can edit, or its author). */
+  public async resolveSuggestion(client: Client, docId: string, id: number): Promise<void> {
+    const auth = await this._authorize(client, docId, "viewers");
+    const userId = this._requireUserId(client);
+    if (!Number.isInteger(id)) { throw new ApiError("Invalid suggestion", 400); }
+    const canEdit = auth.getCachedAuth().access !== "viewers";
+    await this._storage.withDoc(docId, { write: true }, async (file) => {
+      const suggestion = await file.getSuggestion(id);
+      if (!suggestion) { return; }
+      if (!canEdit && suggestion.userId !== userId) {
+        throw new ApiError("Only members who can edit the document handle suggestions", 403);
+      }
+      await file.removeSuggestion(id);
+    });
+    this._broadcast(docId, null, { type: "encryptedDocSuggestions", data: { docId } });
+  }
+
   /** The snapshots the server keeps of the document (that it can be restored to). */
   public async listSnapshots(client: Client, docId: string): Promise<EncryptedSnapshotInfo[]> {
     await this._authorize(client, docId, "viewers");
@@ -915,6 +981,11 @@ export class EncryptionRelay {
   /** How many answers to forms are waiting to be added to the document. */
   public async countInbox(docId: string): Promise<number> {
     return this._storage.withDoc(docId, { write: false }, file => file.countInbox());
+  }
+
+  /** How many suggestions are waiting to be applied or dismissed. */
+  public async countSuggestions(docId: string): Promise<number> {
+    return this._storage.withDoc(docId, { write: false }, file => file.countSuggestions());
   }
 
   /** The bytes of a payload sent by a member, for the document they locked. */

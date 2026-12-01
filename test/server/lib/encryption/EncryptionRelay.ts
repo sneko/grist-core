@@ -787,6 +787,69 @@ describe("encryption/EncryptionRelay", function() {
     });
   });
 
+  describe("suggestions", function() {
+    it("keeps suggestions until members who can edit handle them", async function() {
+      const suggestDocId = await owner.newDoc({ name: "suggest", options: { encryption: { version: 1 } } }, wsId);
+      const alice = await connect("chimpy@getgrist.com");
+      const kiwi = await connect("kiwi@getgrist.com");
+      await call(alice, "openEncryptedDoc", suggestDocId);
+      await call(alice, "createEncryptionKey", suggestDocId,
+        { scope: DOC_SCOPE, keyId: "doc~s", baseActionNum: 0, wraps: [wrap(ids["chimpy@getgrist.com"])] });
+      await call(alice, "saveEncryptedSnapshot", suggestDocId, 0, "doc~s", b64("state0"));
+      await call(alice, "shareEncryptionKeys", suggestDocId, [wrap(ids["kiwi@getgrist.com"], "doc~s")]);
+      await call(kiwi, "openEncryptedDoc", suggestDocId);
+      // Viewers suggest only to documents that accept suggestions.
+      await assert.isRejected(call(kiwi, "submitEncryptedSuggestion", suggestDocId, "doc~s", b64("s1")),
+        /doesn't accept suggestions/);
+      await owner.updateDoc(suggestDocId, { options: { proposedChanges: { acceptProposals: true } } });
+      home.dbManager.flushDocAuthCache();
+      await call(kiwi, "openEncryptedDoc", suggestDocId);
+      await assert.isRejected(call(kiwi, "submitEncryptedSuggestion", suggestDocId, "doc~old", b64("s1")),
+        /current document key/);
+      const id = await call(kiwi, "submitEncryptedSuggestion", suggestDocId, "doc~s", b64("s1"));
+      assert.equal((await nextMessage(alice, "encryptedDocSuggestions"))?.data.docId, suggestDocId);
+      await call(alice, "submitEncryptedSuggestion", suggestDocId, "doc~s", b64("s2"));
+      // Viewers see theirs; members who can edit see all.
+      assert.deepEqual((await call(kiwi, "listEncryptedSuggestions", suggestDocId)).map((x: any) => x.payload),
+        [b64("s1")]);
+      const all = await call(alice, "listEncryptedSuggestions", suggestDocId);
+      assert.deepEqual(all.map((x: any) => [x.payload, x.userId]),
+        [[b64("s1"), ids["kiwi@getgrist.com"]], [b64("s2"), ids["chimpy@getgrist.com"]]]);
+      // Viewers can only withdraw their own.
+      await assert.isRejected(call(kiwi, "resolveEncryptedSuggestion", suggestDocId, all[1].id), /handle suggestions/);
+      await call(kiwi, "resolveEncryptedSuggestion", suggestDocId, id);
+      await call(alice, "resolveEncryptedSuggestion", suggestDocId, all[1].id);
+      assert.deepEqual(await call(alice, "listEncryptedSuggestions", suggestDocId), []);
+      await owner.deleteDoc(suggestDocId);
+    });
+
+    it("doesn't lose suggestions waiting when the document's encryption is removed", async function() {
+      const suggestDocId = await owner.newDoc({ name: "suggest locked", options: { encryption: { version: 1 } } },
+        wsId);
+      await owner.updateDoc(suggestDocId, { options: { proposedChanges: { acceptProposals: true } } });
+      home.dbManager.flushDocAuthCache();
+      const alice = await connect("chimpy@getgrist.com");
+      const kiwi = await connect("kiwi@getgrist.com");
+      await call(alice, "openEncryptedDoc", suggestDocId);
+      await call(alice, "createEncryptionKey", suggestDocId,
+        { scope: DOC_SCOPE, keyId: "doc~sl", baseActionNum: 0, wraps: [wrap(ids["chimpy@getgrist.com"])] });
+      await call(alice, "saveEncryptedSnapshot", suggestDocId, 0, "doc~sl", b64("state0"));
+      await call(alice, "shareEncryptionKeys", suggestDocId, [wrap(ids["kiwi@getgrist.com"], "doc~sl")]);
+      await call(kiwi, "openEncryptedDoc", suggestDocId);
+      const id = await call(kiwi, "submitEncryptedSuggestion", suggestDocId, "doc~sl", b64("s1"));
+      // Suggestions waiting must be applied or dismissed first (the document stays unlocked).
+      await assert.isRejected(call(alice, "beginDocDecryption", suggestDocId), /Suggestions are waiting/);
+      assert.isNull(await call(kiwi, "getDocLock", suggestDocId));
+      await call(alice, "resolveEncryptedSuggestion", suggestDocId, id);
+      // Once started, no new ones are taken.
+      await call(alice, "beginDocDecryption", suggestDocId);
+      await assert.isRejected(call(kiwi, "submitEncryptedSuggestion", suggestDocId, "doc~sl", b64("s2")),
+        /being changed by another member/);
+      await call(alice, "unlockEncryptedDoc", suggestDocId);
+      await owner.deleteDoc(suggestDocId);
+    });
+  });
+
   describe("forms", function() {
     it("serves published forms to anyone, and keeps their answers until added", async function() {
       const formDocId = await owner.newDoc({ name: "forms", options: { encryption: { version: 1 } } }, wsId);

@@ -15,7 +15,7 @@
 import { ApiError } from "app/common/ApiError";
 import {
   Base64, ENCRYPTED_PART_BYTES, EncryptedActionRecord,
-  EncryptedInboxEntry, EncryptedSnapshotInfo, EncryptedSnapshotRecord, PayloadSource,
+  EncryptedInboxEntry, EncryptedSnapshotInfo, EncryptedSnapshotRecord, EncryptedSuggestion, PayloadSource,
 } from "app/common/encryption/EncryptionTypes";
 import { IDocStorageManager } from "app/server/lib/IDocStorageManager";
 import log from "app/server/lib/log";
@@ -60,6 +60,13 @@ const CREATE_TABLES = `
   );
   CREATE TABLE IF NOT EXISTS _gristsys_EncryptedFiles (
     fileId TEXT PRIMARY KEY,
+    payload BLOB NOT NULL,
+    userId INTEGER,
+    timeMs INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS _gristsys_EncryptedSuggestions (
+    id INTEGER PRIMARY KEY,
+    keyId TEXT NOT NULL,
     payload BLOB NOT NULL,
     userId INTEGER,
     timeMs INTEGER NOT NULL
@@ -377,6 +384,39 @@ export class EncryptedDocFile {
     return removed;
   }
 
+  /** Adds a suggestion of changes (see EncryptedSuggestion). Returns its id. */
+  public async addSuggestion(keyId: string, payload: Base64, userId: number | null): Promise<number> {
+    return this.transaction(async () => {
+      await this.db.run(
+        "INSERT INTO _gristsys_EncryptedSuggestions (keyId, payload, userId, timeMs) VALUES (?, ?, ?, ?)",
+        keyId, fromBase64(payload), userId, Date.now());
+      return (await this.db.get("SELECT last_insert_rowid() AS id"))!.id;
+    });
+  }
+
+  /** Suggestions not handled yet, oldest first (only those by userId, if given). */
+  public async getSuggestions(options: { userId?: number } = {}): Promise<EncryptedSuggestion[]> {
+    const rows = await this.db.all(
+      "SELECT id, keyId, payload, userId, timeMs FROM _gristsys_EncryptedSuggestions " +
+      (options.userId !== undefined ? "WHERE userId = ? " : "") + "ORDER BY id",
+      ...(options.userId !== undefined ? [options.userId] : []));
+    return rows.map(toSuggestion);
+  }
+
+  public async getSuggestion(id: number): Promise<EncryptedSuggestion | null> {
+    const row = await this.db.get(
+      "SELECT id, keyId, payload, userId, timeMs FROM _gristsys_EncryptedSuggestions WHERE id = ?", id);
+    return row ? toSuggestion(row) : null;
+  }
+
+  public async countSuggestions(): Promise<number> {
+    return (await this.db.get("SELECT COUNT(*) AS n FROM _gristsys_EncryptedSuggestions"))?.n || 0;
+  }
+
+  public async removeSuggestion(id: number): Promise<void> {
+    await this.db.run("DELETE FROM _gristsys_EncryptedSuggestions WHERE id = ?", id);
+  }
+
   /** Starts an upload, for a payload too big for a single message. Returns its id. */
   public async beginUpload(): Promise<string> {
     await this.db.run("DELETE FROM _gristsys_EncryptedUploads WHERE timeMs < ?", Date.now() - UPLOAD_EXPIRY_MS);
@@ -516,6 +556,10 @@ function toActionRecord(row: any): EncryptedActionRecord {
     userId: row.userId,
     timeMs: row.timeMs,
   };
+}
+
+function toSuggestion(row: any): EncryptedSuggestion {
+  return { id: row.id, keyId: row.keyId, payload: toBase64(row.payload), userId: row.userId, timeMs: row.timeMs };
 }
 
 function toBase64(bytes: Uint8Array | null): Base64 {

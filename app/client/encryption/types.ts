@@ -3,7 +3,7 @@
  * EncryptedDocSession, and exposed as DocComm.encryption). Kept apart so that UI code can use it
  * without loading the encryption code, which only encrypted documents load.
  */
-import { CellValue } from "app/common/DocActions";
+import { CellValue, UserAction } from "app/common/DocActions";
 import { EncryptedSnapshotInfo, EncryptionMember } from "app/common/encryption/EncryptionTypes";
 
 import { Emitter } from "grainjs";
@@ -23,6 +23,12 @@ export interface IDocEncryption {
   readonly userId: number | null;
   // Emitted when keys or members change, or which columns are private.
   readonly keysChanged: Emitter;
+  /** Whether the user's changes are suggestions (they can't edit, but the document accepts suggestions). */
+  readonly isSuggesting: boolean;
+  /** How many changes are waiting to be sent as a suggestion. */
+  readonly pendingSuggestionCount: number;
+  /** Emitted when suggestions are added or handled, or when changes are made while suggesting. */
+  readonly suggestionsChanged: Emitter;
   /** Emitted when answers to forms arrive, get added, or can't be (see getWaitingAnswers()). */
   readonly inboxChanged: Emitter;
   /** Whether the user can read all of the document (needed to decrypt or copy it). */
@@ -58,6 +64,13 @@ export interface IDocEncryption {
   importFiles(files: File[]): Promise<string[]>;
   /** Imports a Google Drive file (downloaded by the browser, given the user's authorization code). */
   importFromGoogleDrive(url: string, code: string): Promise<string[]>;
+  submitSuggestion(desc: string): Promise<void>;
+  discardSuggestion(): Promise<void>;
+  /** Suggestions waiting (all of them for members who can edit; their own for others). */
+  listSuggestions(): Promise<{ id: number, userName: string, timeMs: number, desc: string,
+    userActions: UserAction[] }[]>;
+  applySuggestion(id: number): Promise<void>;
+  dismissSuggestion(id: number): Promise<void>;
   /** Publishes a form section as an encrypted form (see EncryptedForms.ts). */
   publishForm(sectionId: number): Promise<void>;
   unpublishForm(sectionId: number): Promise<void>;

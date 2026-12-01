@@ -7,7 +7,8 @@
 import { base64ToBytes, bytesToBase64 } from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, DocKeyInfo, DocKeyRecord, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotRecord, EncryptionMember, isColumnScope, NewKeyRequest,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotRecord, EncryptedSuggestion, EncryptionMember,
+  isColumnScope, NewKeyRequest,
   ScopeBinding,
 } from "app/common/encryption/EncryptionTypes";
 import { IEncryptionRelay, LocalActiveDoc } from "app/common/encryption/LocalActiveDoc";
@@ -30,6 +31,7 @@ export class MemoryRelay {
   // Every push attempt, in order, by member.
   public pushLog: { userId: number, baseActionNum: number, keyId: string, outcome: string }[] = [];
   public files = new Map<string, Base64>();
+  public suggestions: EncryptedSuggestion[] = [];
   public inbox: EncryptedInboxEntry[] = [];
   // How many snapshots were saved along with key changes.
   public keyChangeSnapshots = 0;
@@ -319,6 +321,22 @@ export class RelayClient implements IEncryptionRelay {
 
   public async dropInbox(ids: number[]) {
     this._relay.inbox = this._relay.inbox.filter(e => !ids.includes(e.id));
+  }
+
+  public async submitSuggestion(keyId: string, payload: Base64) {
+    if (this._relay.currentKey(DOC_SCOPE)?.keyId !== keyId) { throw new Error("Not the current document key"); }
+    const id = this._relay.suggestions.length + 1;
+    this._relay.suggestions.push({ id, keyId, payload, userId: this.userId, timeMs: Date.now() });
+    return id;
+  }
+
+  public async listSuggestions() {
+    const member = this._relay.members.find(m => m.userId === this.userId)!;
+    return this._relay.suggestions.filter(s => member.access !== "viewers" || s.userId === this.userId);
+  }
+
+  public async resolveSuggestion(id: number) {
+    this._relay.suggestions = this._relay.suggestions.filter(s => s.id !== id);
   }
 
   public async releaseScope(scope: string, baseActionNum: number, record?: Base64) {

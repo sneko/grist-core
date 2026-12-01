@@ -54,7 +54,7 @@ describe("encryption/LocalActiveDoc", function() {
   }
 
   async function join(relay: MemoryRelay, member: MemoryMember, options: {
-    create?: boolean, snapshotEvery?: number,
+    create?: boolean, snapshotEvery?: number, canSuggest?: boolean,
   } = {}): Promise<Participant> {
     const client = relay.connect(member.userId);
     const received: LocalDocUserAction[] = [];
@@ -69,6 +69,7 @@ describe("encryption/LocalActiveDoc", function() {
         .toJSON(),
       userName: member.email,
       canEdit: member.access !== "viewers",
+      canSuggest: options.canSuggest,
       onDocUserAction: action => received.push(action),
       onInvalidChange: change => skipped.push(change),
       onRotationFailed: e => rotationFailures.push(e),
@@ -1409,6 +1410,81 @@ describe("encryption/LocalActiveDoc", function() {
       const c2 = await join(relay, carol);
       await assert.isRejected(c2.doc.exportPlain(), /can read everything/);
       leave(relay, c2);
+    });
+  });
+
+  describe("suggestions", function() {
+    let relay: MemoryRelay;
+    let a: Participant;   // Owner.
+    let d: Participant;   // Viewer, who may suggest changes.
+
+    before(async function() {
+      relay = await newRelay(dave);
+      a = await join(relay, alice, { create: true });
+      await giveKeys(relay, DOC_SCOPE, dave);
+      await a.doc.applyUserActions([
+        ["AddTable", "Staff", [
+          { id: "Name", type: "Text", isFormula: false },
+          { id: "Salary", type: "Numeric", isFormula: false },
+        ]],
+        ["BulkAddRecord", "Staff", [null, null], { Name: ["Ana", "Ben"], Salary: [52100, 61300] }],
+      ]);
+      const cols = await tableValues(a, "_grist_Tables_column");
+      await a.doc.createScopeKey(makeColumnScope(), [{ ...alice, vaultUserId: vaultIdFor(alice) }],
+        cols[2][cols[3].colId.indexOf("Salary")], { compact: true });
+      d = await join(relay, dave, { canSuggest: true });
+    });
+
+    after(function() {
+      for (const p of [a, d]) { leave(relay, p); }
+    });
+
+    it("keeps changes local while suggesting, holding back others' changes", async function() {
+      assert.isTrue(d.doc.isSuggesting);
+      const head = relay.head;
+      await d.doc.applyUserActions([["UpdateRecord", "Staff", 2, { Name: "Benjamin" }]]);
+      await d.doc.applyUserActions([["AddRecord", "Staff", null, { Name: "Cleo" }]]);
+      assert.equal(d.doc.pendingSuggestionCount, 2);
+      assert.equal(relay.head, head);
+      assert.deepEqual((await tableValues(d, "Staff"))[3].Name, ["Ana", "Benjamin", "Cleo"]);
+      // Undoing the latest one.
+      const latest = d.received[d.received.length - 1].actionGroup;
+      await d.doc.applyUserActionsById([latest.actionNum], [latest.actionHash], true);
+      assert.deepEqual((await tableValues(d, "Staff"))[3].Name, ["Ana", "Benjamin"]);
+      assert.equal(d.doc.pendingSuggestionCount, 1);
+      // Changes from others wait.
+      await a.doc.applyUserActions([["UpdateRecord", "Staff", 1, { Name: "Anna" }]]);
+      await d.doc.sync();
+      assert.deepEqual((await tableValues(d, "Staff"))[3].Name, ["Ana", "Benjamin"]);
+      // Suggestions can't involve private columns.
+      await assert.isRejected(d.doc.applyUserActions([["UpdateRecord", "Staff", 1, { Salary: 1 }]]),
+        /member with access|private/);
+    });
+
+    it("sends suggestions, which members who can edit apply or dismiss", async function() {
+      await d.doc.submitSuggestion("Ben prefers Benjamin");
+      // Undone locally, with others' changes applied now.
+      assert.equal(d.doc.pendingSuggestionCount, 0);
+      assert.deepEqual((await tableValues(d, "Staff"))[3].Name, ["Anna", "Ben"]);
+      assert.lengthOf(relay.suggestions, 1);
+      assert.notInclude(relay.suggestions[0].payload, "Benjamin");
+      // Only its author sees it among viewers; members who can edit see all.
+      assert.deepEqual((await d.doc.listSuggestions()).map(s => s.desc), ["Ben prefers Benjamin"]);
+      const [suggestion] = await a.doc.listSuggestions();
+      assert.deepEqual(suggestion.userActions, [["UpdateRecord", "Staff", 2, { Name: "Benjamin" }]]);
+      assert.equal(suggestion.userId, dave.userId);
+      await a.doc.applySuggestion(suggestion.id);
+      assert.lengthOf(relay.suggestions, 0);
+      await d.doc.sync();
+      assert.deepEqual((await tableValues(d, "Staff"))[3].Name, ["Anna", "Benjamin"]);
+      assert.match(a.doc.getActionSummaries().slice(-1)[0].desc!, /Suggested by dave@example.com: Ben prefers Benjamin/);
+
+      await d.doc.applyUserActions([["AddRecord", "Staff", null, { Name: "Cleo" }]]);
+      await d.doc.submitSuggestion("");
+      await a.doc.dismissSuggestion((await a.doc.listSuggestions())[0].id);
+      assert.lengthOf(relay.suggestions, 0);
+      await a.doc.sync();
+      assert.deepEqual((await tableValues(a, "Staff"))[3].Name, ["Anna", "Benjamin"]);
     });
   });
 

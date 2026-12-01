@@ -1012,7 +1012,10 @@
         "Suggest changes": "Suggest changes",
         "current version": "current version",
         "original": "original",
-        "Only members who can read all of the document can copy it": "Only members who can read all of the document can copy it"
+        "Only members who can read all of the document can copy it": "Only members who can read all of the document can copy it",
+        "Discard my changes": "Discard my changes",
+        "My suggestions waiting": "My suggestions waiting",
+        "Send suggestion": "Send suggestion"
     },
     "SiteSwitcher": {
         "Create new team site": "Create new team site",
@@ -3757,7 +3760,24 @@
         "{{number}} form answers are waiting. Only editors or owners with access to {{missing}} can add them._one": "{{number}} form answer is waiting. Only editors or owners with access to {{missing}} can add it.",
         "{{number}} form answers are waiting. Only editors or owners with access to {{missing}} can add them._other": "{{number}} form answers are waiting. Only editors or owners with access to {{missing}} can add them.",
         "{{number}} form answers are waiting. You can't add them. {{reason}}_one": "{{number}} form answer is waiting. You can't add it. {{reason}}",
-        "{{number}} form answers are waiting. You can't add them. {{reason}}_other": "{{number}} form answers are waiting. You can't add them. {{reason}}"
+        "{{number}} form answers are waiting. You can't add them. {{reason}}_other": "{{number}} form answers are waiting. You can't add them. {{reason}}",
+        "A member": "A member",
+        "Apply": "Apply",
+        "Close": "Close",
+        "Discard": "Discard",
+        "Discard your changes?": "Discard your changes?",
+        "Dismiss": "Dismiss",
+        "Make your changes first: they'll be sent as a suggestion.": "Make your changes first: they'll be sent as a suggestion.",
+        "Send": "Send",
+        "Send your suggestion": "Send your suggestion",
+        "Suggestion sent.": "Suggestion sent.",
+        "Suggestions": "Suggestions",
+        "The changes you made (not sent as a suggestion yet) will be undone.": "The changes you made (not sent as a suggestion yet) will be undone.",
+        "There are no suggestions waiting.": "There are no suggestions waiting.",
+        "What do you suggest, and why? (optional)": "What do you suggest, and why? (optional)",
+        "Withdraw": "Withdraw",
+        "Your changes ({{count}}) are sent to the members who can edit this document, who may apply them. They're undone here meanwhile._one": "Your change is sent to the members who can edit this document, who may apply it. It's undone here meanwhile.",
+        "Your changes ({{count}}) are sent to the members who can edit this document, who may apply them. They're undone here meanwhile._other": "Your changes ({{count}}) are sent to the members who can edit this document, who may apply them. They're undone here meanwhile."
     },
     "EncryptedAccessRules": {
         "Access rules": "Access rules",

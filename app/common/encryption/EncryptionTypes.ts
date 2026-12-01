@@ -120,6 +120,19 @@ export interface EncryptedSnapshotInfo {
 }
 
 /**
+ * Changes suggested by a member (e.g. a viewer, when the document accepts suggestions), until a
+ * member who can edit the document applies them or dismisses them. Its payload is an encrypted
+ * marshalled SuggestionBundle (see EncryptedPayloads.ts), encrypted with the document key keyId.
+ */
+export interface EncryptedSuggestion {
+  id: number;
+  keyId: string;
+  payload: Base64;
+  userId: number | null;     // Who suggested it (as identified by the server).
+  timeMs: number;
+}
+
+/**
  * An answer to a form of an encrypted document, encrypted for the form (see EncryptedForms.ts),
  * waiting to be added to the document by a member who can edit it.
  */

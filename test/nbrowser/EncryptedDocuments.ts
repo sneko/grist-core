@@ -1,7 +1,7 @@
 /**
  * Encrypted documents, in the browser: creation, editing, private columns and tables, attachments,
- * imports and exports, forms, and the guarantee that the server only ever stores ciphertext. Uses
- * the mock provider (hardcoded key) in place of a real key provider.
+ * imports and exports, forms, suggestions, and the guarantee that the server only ever stores
+ * ciphertext. Uses the mock provider (hardcoded key) in place of a real key provider.
  */
 import { decryptBundle, decryptSnapshot } from "app/common/encryption/EncryptedPayloads";
 import { MockKeyVault } from "app/common/encryption/EncryptionCrypto";
@@ -959,6 +959,78 @@ describe("EncryptedDocuments", function() {
         const done = arguments[arguments.length - 1];
         fetch(arguments[0]).then(r => r.text()).then(done, e => done(String(e)));
       `, ownerApi.getDocAPI(docId).getAttachmentDownloadUrl(1)), "attached report");
+    });
+  });
+
+  describe("suggestions", function() {
+    let docId: string;
+    const viewer = gu.translateUser("user3");
+    let ownerWindow: string;
+    let viewerWindow: string;
+
+    before(async function() {
+      const ws = (await ownerApi.getOrgWorkspaces("current"))[0].id;
+      owner = await gu.session().user("user1").teamSite.login({});
+      docId = await ownerApi.newDoc({ name: "Suggest", options: { encryption: { version: 1 } } }, ws);
+      cleanup.addAfterAll(() => ownerApi.deleteDoc(docId));
+      await ownerApi.updateDocPermissions(docId, { users: { [viewer.email]: "viewers" } });
+      await ownerApi.updateDoc(docId, { options: { proposedChanges: { acceptProposals: true } } });
+      ownerWindow = await driver.getWindowHandle();
+      await owner.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await gu.sendActions([["BulkAddRecord", "Table1", [null], { A: ["draft"] }]]);
+      // Opening it, the owner is told the viewer waits to be accepted, and accepts them.
+      await driver.findContentWait(".test-notifier-toast-wrapper", /waiting for you to accept them/, 10000);
+      await driver.findContent(".test-notifier-toast-custom-action", /Review/i).click();
+      await acceptAllInSharingDialog();
+      await driver.switchTo().newWindow("tab");
+      viewerWindow = await driver.getWindowHandle();
+      const session = await gu.session().user("user3").teamSite.addLogin();
+      await session.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+    });
+
+    after(async function() {
+      if (viewerWindow) {
+        await driver.switchTo().window(viewerWindow);
+        await driver.close();
+      }
+      await driver.switchTo().window(ownerWindow);
+    });
+
+    it("lets viewers suggest changes, which owners apply", async function() {
+      // The viewer edits: it's a suggestion, made in their browser only.
+      await gu.getCell({ col: "A", rowNum: 1 }).click();
+      await gu.enterCell("final");
+      await gu.waitForServer();
+      assert.equal(await gu.getCell({ col: "A", rowNum: 1 }).getText(), "final");
+      await driver.switchTo().window(ownerWindow);
+      await gu.openPage("Table1");
+      assert.equal(await gu.getCell({ col: "A", rowNum: 1 }).getText(), "draft");
+
+      await driver.switchTo().window(viewerWindow);
+      await driver.findContent(".test-tb-share-action", /Send suggestion/).click();
+      await driver.findWait(".test-suggestion-desc", 2000).sendKeys("Ready");
+      await driver.find(".test-modal-confirm").click();
+      await gu.waitToPass(async () => {
+        assert.equal(await gu.getCell({ col: "A", rowNum: 1 }).getText(), "draft");
+      });
+
+      await driver.switchTo().window(ownerWindow);
+      await driver.find(".test-tools-encrypted-suggestions").click();
+      await driver.findContentWait(".test-suggestion", /Ready/, 5000);
+      await driver.find(".test-suggestion-apply").click();
+      await gu.waitForServer();
+      await gu.waitToPass(async () => {
+        assert.isFalse(await driver.find(".test-suggestion").isPresent());
+      });
+      await gu.sendKeys(Key.ESCAPE);
+      assert.equal(await gu.getCell({ col: "A", rowNum: 1 }).getText(), "final");
+      await driver.switchTo().window(viewerWindow);
+      await gu.waitToPass(async () => {
+        assert.equal(await gu.getCell({ col: "A", rowNum: 1 }).getText(), "final");
+      }, 10000);
+      await driver.switchTo().window(ownerWindow);
     });
   });
 });

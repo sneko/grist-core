@@ -12,7 +12,7 @@ import { AttachmentTransferStatus } from "app/common/UserAPI";
 export const ValidEvent = StringUnion(
   "docListAction", "docUserAction", "docShutdown", "docError",
   "docUsage", "docChatter", "docUserPresenceUpdate", "clientConnect",
-  "encryptedDocAction", "encryptedDocKeys", "encryptedDocLock", "encryptedDocInbox");
+  "encryptedDocAction", "encryptedDocKeys", "encryptedDocLock", "encryptedDocSuggestions", "encryptedDocInbox");
 export type ValidEvent = typeof ValidEvent.type;
 
 /**
@@ -69,7 +69,7 @@ export type CommDocEventType = CommDocMessage["type"];
  * openDoc (see app/server/lib/encryption/EncryptionRelay.ts). They are identified by docId, not docFD.
  */
 export type CommEncryptionMessage = CommEncryptedDocAction | CommEncryptedDocKeys | CommEncryptedDocLock |
-  CommEncryptedDocInbox;
+  CommEncryptedDocSuggestions | CommEncryptedDocInbox;
 
 /** A change to an encrypted document, made by another browser. */
 export interface CommEncryptedDocAction extends CommMessageBase {
@@ -87,6 +87,12 @@ export interface CommEncryptedDocKeys extends CommMessageBase {
 export interface CommEncryptedDocLock extends CommMessageBase {
   type: "encryptedDocLock";
   data: EncryptedLockMessage;
+}
+
+/** Suggestions of changes to an encrypted document were added or handled. */
+export interface CommEncryptedDocSuggestions extends CommMessageBase {
+  type: "encryptedDocSuggestions";
+  data: EncryptedKeysMessage;
 }
 
 /** Answers to forms of an encrypted document arrived. */

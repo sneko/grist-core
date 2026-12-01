@@ -55,13 +55,13 @@ import {
 } from "app/common/encryption/ColumnPrivacy";
 import { decryptFile, encryptFile, makeFileIdent, parseFileIdent } from "app/common/encryption/EncryptedAttachments";
 import {
-  decryptBundle, decryptKeyRecord, decryptSnapshot, DocChangeBundle, DocSnapshotPayload,
-  encryptBundle, encryptKeyRecord, encryptSnapshot,
+  decryptBundle, decryptKeyRecord, decryptSnapshot, decryptSuggestion, DocChangeBundle, DocSnapshotPayload,
+  encryptBundle, encryptKeyRecord, encryptSnapshot, encryptSuggestion,
 } from "app/common/encryption/EncryptedPayloads";
 import { base64ToBytes, bytesToBase64, KeyRecipient, sha256Hex } from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotRecord, EncryptionKeysResult,
+  EncryptedInboxEntry, EncryptedPushResult, EncryptedSnapshotRecord, EncryptedSuggestion, EncryptionKeysResult,
   EncryptionMember, KeyChangeRecord, makeKeyId, NewKeyRequest,
 } from "app/common/encryption/EncryptionTypes";
 import { Keyring, MissingKeyError, TamperedKeysError } from "app/common/encryption/Keyring";
@@ -93,8 +93,20 @@ export interface IEncryptionRelay {
   releaseScope(scope: string, baseActionNum: number, record?: Base64): Promise<EncryptedPushResult>;
   getSnapshot(actionNum: number): Promise<EncryptedSnapshotRecord>;
   restoreSnapshot(baseActionNum: number, keyId: string, payload: Uint8Array): Promise<EncryptedPushResult>;
+  submitSuggestion(keyId: string, payload: Base64): Promise<number>;
   listInbox(): Promise<EncryptedInboxEntry[]>;
   dropInbox(ids: number[]): Promise<void>;
+  listSuggestions(): Promise<EncryptedSuggestion[]>;
+  resolveSuggestion(id: number): Promise<void>;
+}
+
+/** Changes suggested by a member, as listed for members who can apply them. */
+export interface SuggestionInfo {
+  id: number;
+  userId: number | null;
+  timeMs: number;
+  desc: string;
+  userActions: UserAction[];
 }
 
 /** What GristDoc expects to receive for each change (see CommDocUserAction). */
@@ -114,6 +126,9 @@ export interface LocalActiveDocOptions {
   // How the user appears in the history of the document.
   userName: string;
   canEdit: boolean;
+  // For members who can't edit: whether they may suggest changes (made locally, and sent as a
+  // suggestion for members who can edit to apply, see submitSuggestion()).
+  canSuggest?: boolean;
   onDocUserAction: (action: LocalDocUserAction) => void;
   // How the encryption service identifies a member (needed to give them keys), if it can.
   vaultIdFor: (member: { userId: number, vaultUserId: string | null }) => string | null;
@@ -250,6 +265,11 @@ export class LocalActiveDoc {
   private _revealScheduled = false;
   private _reservedTableRefs: number[] = [];
   private _reservedColRefs: number[] = [];
+  // Changes made while suggesting (see submitSuggestion()), applied locally only, and changes from
+  // others held back meanwhile (they're applied once the suggestion is sent or discarded).
+  private _pending: { num: number, actions: UserAction[], undo: DocAction[] }[] = [];
+  private _nextPendingNum = -1;
+  private _heldBack: EncryptedActionRecord[] = [];
   private _nextQuerySubId = 1;
 
   private constructor(private _options: LocalActiveDocOptions) {
@@ -319,6 +339,7 @@ export class LocalActiveDoc {
   }
 
   public async applyUserActions(actions: UserAction[], options?: ApplyUAOptions): Promise<ApplyUAResult> {
+    if (this.isSuggesting) { return this._exclusive(() => this._applySuggested(actions)); }
     this._assertCanEdit();
     return this._exclusive(() => this._applyAndPush(actions, options || {}));
   }
@@ -350,9 +371,75 @@ export class LocalActiveDoc {
     });
   }
 
+  /** Whether changes are suggestions (see submitSuggestion()). */
+  public get isSuggesting() { return !this.canEdit && Boolean(this._options.canSuggest); }
+
+  /** How many changes are waiting to be sent as a suggestion. */
+  public get pendingSuggestionCount() { return this._pending.length; }
+
+  /**
+   * Sends the changes made while suggesting (for members who can't edit the document), as a
+   * suggestion that members who can edit it may apply. They're undone locally meanwhile.
+   */
+  public async submitSuggestion(desc: string): Promise<number> {
+    return this._exclusive(async () => {
+      if (this._pending.length === 0) { throw new Error("There are no changes to suggest"); }
+      const keyId = this._keyring.currentKeyId(DOC_SCOPE);
+      const payload = await encryptSuggestion(this._keyring, keyId, {
+        v: 1, userActions: flatten(this._pending.map(p => p.actions)), desc, time: Date.now(),
+      });
+      const id = await this._relay.submitSuggestion(keyId, bytesToBase64(payload));
+      await this._dropPending();
+      return id;
+    });
+  }
+
+  /** Undoes the changes made while suggesting, without sending them. */
+  public async discardSuggestion(): Promise<void> {
+    return this._exclusive(() => this._dropPending());
+  }
+
+  /**
+   * Suggestions waiting to be handled (all of them for members who can edit the document; their
+   * own for others), readable.
+   */
+  public async listSuggestions(): Promise<SuggestionInfo[]> {
+    const result: SuggestionInfo[] = [];
+    for (const suggestion of await this._relay.listSuggestions()) {
+      try {
+        const bundle = await decryptSuggestion(this._keyring, suggestion.keyId, base64ToBytes(suggestion.payload));
+        result.push({ id: suggestion.id, userId: suggestion.userId, timeMs: suggestion.timeMs, desc: bundle.desc,
+          userActions: bundle.userActions });
+      } catch (e) {
+        this._log("Skipping a suggestion that can't be read", e);
+      }
+    }
+    return result;
+  }
+
+  /** Applies a suggestion (as a change by this member, who must be able to edit), and removes it. */
+  public async applySuggestion(id: number): Promise<ApplyUAResult> {
+    this._assertCanEdit();
+    const suggestion = (await this.listSuggestions()).find(s => s.id === id);
+    if (!suggestion) { throw new Error("This suggestion was already handled"); }
+    const label = await this._memberLabel(suggestion.userId);
+    const result = await this.applyUserActions(suggestion.userActions,
+      { desc: `Suggested by ${label}${suggestion.desc ? `: ${suggestion.desc}` : ""}` });
+    await this._relay.resolveSuggestion(id);
+    return result;
+  }
+
+  /** Removes a suggestion without applying it (or withdraws one's own). */
+  public async dismissSuggestion(id: number): Promise<void> {
+    await this._relay.resolveSuggestion(id);
+  }
+
   /** Redo (or undo, if `undo` is set) changes identified by number and hash. */
   public async applyUserActionsById(actionNums: number[], actionHashes: string[], undo: boolean,
     options?: ApplyUAOptions): Promise<ApplyUAResult> {
+    if (this.isSuggesting) {
+      return this._exclusive(() => this._undoOrRedoSuggested(actionNums, undo));
+    }
     this._assertCanEdit();
     return this._exclusive(async () => {
       const entries = actionNums.map((actionNum, i) => {
@@ -877,6 +964,11 @@ export class LocalActiveDoc {
    * the server has that precede them or that we don't have. Must be called while holding the mutex.
    */
   private async _catchUp(records: EncryptedActionRecord[]) {
+    if (this._pending.length > 0) {
+      // Changes from others wait until the suggestion being made is sent or discarded.
+      this._heldBack.push(...records);
+      return;
+    }
     let pending = records.filter(r => r.actionNum > this._head).sort((a, b) => a.actionNum - b.actionNum);
     if (records.length === 0) {
       // Asked to sync: get everything after our head.
@@ -978,7 +1070,69 @@ export class LocalActiveDoc {
       { actionNum: record.actionNum, actionHash, fromSelf: false });
   }
 
-  // A bundle describing a local change, not shared (see _lockUnreadable()).
+  /**
+   * Applies changes as a suggestion (see submitSuggestion()): locally only. Suggestions can't
+   * involve private values (they're readable by all who hold the document key).
+   */
+  private async _applySuggested(actions: UserAction[]): Promise<ApplyUAResult> {
+    const result: EngineResult = await this._engine.call("apply_user_actions", actions, this._options.engineUser);
+    const stored = result.stored.map(env => env[1]);
+    const undo = result.undo.map(env => env[1]);
+    if (stored.length === 0) {
+      return { actionNum: 0, actionHash: null, retValues: result.retValues, isModification: false };
+    }
+    try {
+      const noKeys = () => false;
+      this._privacy.checkChange(stored, noKeys);
+      const privacy = stored.some(touchesColumns) ? await this._computePrivacy() : this._privacy;
+      if (!isEqual(privacy.scopeEntries(), this._privacy.scopeEntries())) {
+        throw new EncryptionAccessError("Suggestions can't involve private columns");
+      }
+      checkMetaAccess([...stored, ...[...undo].reverse()], new ChangePrivacy(this._privacy, privacy),
+        this._metaContext(), noKeys);
+    } catch (e) {
+      await this._revert(undo);
+      throw e;
+    }
+    const num = this._nextPendingNum--;
+    this._pending.push({ num, actions, undo });
+    const actionHash = `suggestion${-num}`;
+    this._emit(this._localBundle(actions), stored, undo, result.retValues,
+      { actionNum: num, actionHash, fromSelf: true });
+    return { actionNum: num, actionHash, retValues: result.retValues, isModification: true };
+  }
+
+  // Undoing (or redoing) changes made while suggesting.
+  private async _undoOrRedoSuggested(actionNums: number[], undo: boolean): Promise<ApplyUAResult> {
+    if (!undo) {
+      // Redo isn't kept for suggestions: they're made again.
+      throw new Error("Can't redo this suggested change: please make it again");
+    }
+    for (const num of [...actionNums].sort((a, b) => a - b)) {
+      const index = this._pending.findIndex(p => p.num === num);
+      if (index < 0) { throw new Error("This suggested change can't be undone anymore"); }
+      // Undo the later ones first.
+      for (const later of this._pending.splice(index).reverse()) { await this._unapply(later); }
+    }
+    return { actionNum: 0, actionHash: null, retValues: [], isModification: true };
+  }
+
+  // Undoes a change made while suggesting, letting the client know.
+  private async _unapply(change: { num: number, actions: UserAction[], undo: DocAction[] }) {
+    await this._revert(change.undo);
+    const reverted = [...change.undo].reverse();
+    this._emit({ ...this._localBundle([["ApplyUndoActions", change.undo]]), internal: true }, reverted, [], [],
+      { actionNum: 0, actionHash: "", fromSelf: true });
+  }
+
+  // Undoes all changes made while suggesting, and applies changes from others held back meanwhile.
+  private async _dropPending() {
+    for (const change of this._pending.splice(0).reverse()) { await this._unapply(change); }
+    await this._catchUp(this._heldBack.splice(0));
+    await this._catchUp([]);
+  }
+
+  // A bundle describing a local change, not shared (see _applySuggested() and _lockUnreadable()).
   private _localBundle(actions: UserAction[]): DocChangeBundle {
     return {
       v: 1, userActions: actions, stored: [], undo: [], retValues: [],

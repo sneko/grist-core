@@ -56,6 +56,33 @@ export async function decryptKeyRecord(keyring: Keyring, keyId: string, payload:
   return record;
 }
 
+/**
+ * Changes suggested by a member who can't make them (see EncryptedSuggestion): the user actions
+ * to apply, which a member who can edit the document applies (computing them anew) if they agree.
+ */
+export interface SuggestionBundle {
+  v: 1;
+  userActions: UserAction[];
+  desc: string;       // What the member says of their suggestion.
+  time: number;
+}
+
+export async function encryptSuggestion(keyring: Keyring, keyId: string, bundle: SuggestionBundle) {
+  return keyring.encrypt(keyId, await gzip(marshalValue(bundle)));
+}
+
+/** Decrypts a suggestion (made by another member: throws if it isn't shaped as one). */
+export async function decryptSuggestion(keyring: Keyring, keyId: string,
+  payload: Uint8Array): Promise<SuggestionBundle> {
+  const bundle = unmarshalValue(await gunzip(await keyring.decrypt(keyId, payload)));
+  if (bundle?.v !== 1 || !Array.isArray(bundle.userActions) ||
+    !bundle.userActions.every((a: unknown) => Array.isArray(a) && typeof a[0] === "string") ||
+    typeof bundle.desc !== "string" || typeof bundle.time !== "number") {
+    throw new Error("Malformed suggestion");
+  }
+  return bundle;
+}
+
 export function marshalValue(value: unknown): Uint8Array {
   const marshaller = new marshal.Marshaller({ stringToBuffer: false, version: 2 });
   marshaller.marshal(value);
