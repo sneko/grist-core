@@ -6,6 +6,8 @@
  *    - "lasuite", the LaSuite encryption service: GRIST_ENCRYPTION_LASUITE_VAULT_URL and
  *      GRIST_ENCRYPTION_LASUITE_INTERFACE_URL, the origins of its vault (which holds users' keys) and
  *      of its interface, as for LaSuite Docs' ENCRYPTION_VAULT_URL and ENCRYPTION_INTERFACE_URL;
+ *    - "openbao", OpenBao or HashiCorp Vault (see encryptionProviders.ts): GRIST_ENCRYPTION_OPENBAO_URL,
+ *      and optionally GRIST_ENCRYPTION_OPENBAO_AUTH_MOUNT, _ROLE, _TRANSIT_MOUNT and _KEY_PREFIX;
  *    - "mock", a stand-in with a hardcoded key (GRIST_ENCRYPTION_MOCK_KEY, 64 hex characters, if
  *      set). Provides no security: for tests and development only, and refused when NODE_ENV is
  *      "production" (as in Grist's images).
@@ -32,9 +34,13 @@ import {
 } from "app/server/lib/encryption/encryptionProviders";
 import { getActiveLoginSystemType } from "app/server/lib/loginSystemHelpers";
 
+import * as express from "express";
+
 const ENV_VARS = [
   "GRIST_ENCRYPTION_FEATURE_ENABLED", "GRIST_ENCRYPTION_PROVIDER",
-  "GRIST_ENCRYPTION_LASUITE_VAULT_URL", "GRIST_ENCRYPTION_LASUITE_INTERFACE_URL", "GRIST_OIDC_IDP_ISSUER",
+  "GRIST_ENCRYPTION_LASUITE_VAULT_URL", "GRIST_ENCRYPTION_LASUITE_INTERFACE_URL",
+  "GRIST_ENCRYPTION_OPENBAO_URL", "GRIST_ENCRYPTION_OPENBAO_AUTH_MOUNT", "GRIST_ENCRYPTION_OPENBAO_ROLE",
+  "GRIST_ENCRYPTION_OPENBAO_TRANSIT_MOUNT", "GRIST_ENCRYPTION_OPENBAO_KEY_PREFIX", "GRIST_OIDC_IDP_ISSUER",
   "GRIST_LOGIN_SYSTEM_TYPE", "GRIST_TEST_LOGIN", "GRIST_GETGRISTCOM_SECRET",
   "GRIST_ENCRYPTION_MOCK_KEY", "GRIST_ENCRYPTION_ALLOWED_WIDGETS", "GRIST_ENCRYPTION_ASSISTANT", "NODE_ENV",
 ];
@@ -113,6 +119,12 @@ function readEncryptionConfig(): EncryptionClientConfig | undefined {
     ...(allowedWidgets.length > 0 ? { allowedWidgets } : {}),
     ...(assistant ? { assistant } : {}),
   };
+}
+
+/** Serves the configured provider's own pages, if any (e.g. where a sign-in to it comes back). */
+export function addEncryptionProviderEndpoints(app: express.Application) {
+  const config = getEncryptionClientConfig();
+  if (config) { encryptionProviders[config.provider.kind].addEndpoints?.(app); }
 }
 
 // Whether users sign in with OIDC: configured, and not replaced by another login system.

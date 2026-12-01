@@ -117,7 +117,9 @@
         "Needed to create end-to-end encrypted documents, and to read those shared with you.": "Needed to create end-to-end encrypted documents, and to read those shared with you.",
         "Not enabled": "Not enabled",
         "Status": "Status",
-        "The encryption service can't be reached": "The encryption service can't be reached"
+        "The encryption service can't be reached": "The encryption service can't be reached",
+        "Enabled (signed out of the key service)": "Enabled (signed out of the key service)",
+        "Sign in": "Sign in"
     },
     "AccountWidget": {
         "Access Details": "Access Details",
@@ -3685,7 +3687,11 @@
         "Attachment not found": "Attachment not found",
         "This is not a link to a Google Drive file": "This is not a link to a Google Drive file",
         "Only members who can read the columns this form fills can publish it": "Only members who can read the columns this form fills can publish it",
-        "The AI assistant is not available for end-to-end encrypted documents": "The AI assistant is not available for end-to-end encrypted documents"
+        "The AI assistant is not available for end-to-end encrypted documents": "The AI assistant is not available for end-to-end encrypted documents",
+        "Encryption is enabled on your account: sign in to the key service again to encrypt this document.": "Encryption is enabled on your account: sign in to the key service again to encrypt this document.",
+        "Encryption is enabled on your account: sign in to the key service again to open this document.": "Encryption is enabled on your account: sign in to the key service again to open this document.",
+        "Sign in": "Sign in",
+        "Sign in to the key service": "Sign in to the key service"
     },
     "EncryptionUI": {
         "End-to-end encryption": "End-to-end encryption",

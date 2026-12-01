@@ -124,7 +124,7 @@ describe("encryption/EncryptionRelay", function() {
       delete process.env.GRIST_ENCRYPTION_PROVIDER;
       assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_PROVIDER must name who holds users' keys/);
       process.env.GRIST_ENCRYPTION_PROVIDER = "other";
-      assert.throws(() => getEncryptionClientConfig(), /unknown provider "other" \(known: lasuite, mock\)/);
+      assert.throws(() => getEncryptionClientConfig(), /unknown provider "other" \(known: lasuite, openbao, mock\)/);
       process.env.GRIST_ENCRYPTION_PROVIDER = "lasuite";
       assert.throws(() => getEncryptionClientConfig(), /"lasuite" encryption provider requires GRIST_ENCRYPTION_LASUITE_VAULT_URL/);
       process.env.GRIST_ENCRYPTION_LASUITE_VAULT_URL = "https://vault.example.com";
@@ -149,9 +149,13 @@ describe("encryption/EncryptionRelay", function() {
       process.env.NODE_ENV = "development";
       process.env.GRIST_ENCRYPTION_LASUITE_VAULT_URL = "https://vault.example.com";
       process.env.GRIST_ENCRYPTION_LASUITE_INTERFACE_URL = "https://interface.example.com";
+      process.env.GRIST_ENCRYPTION_OPENBAO_URL = "https://openbao.example.com";
       delete process.env.GRIST_OIDC_IDP_ISSUER;
-      process.env.GRIST_ENCRYPTION_PROVIDER = "lasuite";
-      assert.throws(() => getEncryptionClientConfig(), /"lasuite" encryption provider requires users to sign in with OIDC/);
+      for (const provider of ["lasuite", "openbao"]) {
+        process.env.GRIST_ENCRYPTION_PROVIDER = provider;
+        assert.throws(() => getEncryptionClientConfig(),
+          new RegExp(`"${provider}" encryption provider requires users to sign in with OIDC`));
+      }
       // The stand-in doesn't: tests sign users in otherwise.
       process.env.GRIST_ENCRYPTION_PROVIDER = "mock";
       assert.equal(getEncryptionClientConfig()?.provider.kind, "mock");
@@ -210,6 +214,38 @@ describe("encryption/EncryptionRelay", function() {
       process.env.GRIST_ENCRYPTION_PROVIDER = "mock";
       process.env.NODE_ENV = "production";
       assert.throws(() => getEncryptionClientConfig(), /no security, and can't be used in production/);
+    });
+
+    it("reads OpenBao's settings, with defaults for its mounts, role and key names", function() {
+      process.env.GRIST_ENCRYPTION_FEATURE_ENABLED = "true";
+      process.env.GRIST_ENCRYPTION_PROVIDER = "openbao";
+      assert.throws(() => getEncryptionClientConfig(), /"openbao" encryption provider requires GRIST_ENCRYPTION_OPENBAO_URL/);
+      process.env.GRIST_ENCRYPTION_OPENBAO_URL = "https://openbao.example.com/";
+      assert.deepEqual(getEncryptionClientConfig()?.provider, {
+        kind: "openbao", url: "https://openbao.example.com", authMount: "oidc", role: "grist",
+        transitMount: "transit", keyPrefix: "grist-user-",
+      });
+      process.env.GRIST_ENCRYPTION_OPENBAO_AUTH_MOUNT = "sso";
+      process.env.GRIST_ENCRYPTION_OPENBAO_ROLE = "grist-docs";
+      process.env.GRIST_ENCRYPTION_OPENBAO_TRANSIT_MOUNT = "kms/transit";
+      process.env.GRIST_ENCRYPTION_OPENBAO_KEY_PREFIX = "docs.";
+      assert.deepEqual(getEncryptionClientConfig()?.provider, {
+        kind: "openbao", url: "https://openbao.example.com", authMount: "sso", role: "grist-docs",
+        transitMount: "kms/transit", keyPrefix: "docs.",
+      });
+      process.env.GRIST_ENCRYPTION_OPENBAO_ROLE = "a role";
+      assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_OPENBAO_ROLE: "a role" is not a valid name/);
+      process.env.GRIST_ENCRYPTION_OPENBAO_ROLE = "grist";
+      // (Keys must be named apart from others in the same engine: the policy opens those it names.)
+      process.env.GRIST_ENCRYPTION_OPENBAO_KEY_PREFIX = "";
+      assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_OPENBAO_KEY_PREFIX: "" is not a valid name/);
+      process.env.GRIST_ENCRYPTION_OPENBAO_KEY_PREFIX = "-docs";
+      assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_OPENBAO_KEY_PREFIX: "-docs" is not a valid name/);
+      process.env.GRIST_ENCRYPTION_OPENBAO_KEY_PREFIX = "grist-user-";
+      process.env.GRIST_ENCRYPTION_OPENBAO_TRANSIT_MOUNT = "t";
+      assert.equal((getEncryptionClientConfig()?.provider as any).transitMount, "t");
+      process.env.GRIST_ENCRYPTION_OPENBAO_URL = "https://openbao.example.com/v1";
+      assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_OPENBAO_URL must be an origin/);
     });
 
     it("identifies users to the provider as it knows them", function() {
