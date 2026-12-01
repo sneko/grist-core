@@ -1,19 +1,25 @@
 # Encrypted documents
 
-Encrypted documents are end-to-end encrypted: the server stores and relays them, but only ever sees ciphertext. Users' keys are held by a key provider, outside of Grist's server. See "Key providers" below for what a provider does, and how to add one.
+Encrypted documents are end-to-end encrypted: the server stores and relays them, but only ever sees ciphertext. Users' keys are held by a key provider, outside of Grist's server: the first one is the LaSuite encryption service (the same as LaSuite Docs and Drive use), whose vault runs in an iframe of its own origin, so Grist itself never holds users' private keys. See "Key providers" below for what a provider does, and how to add one.
 
 ## Configuration
 
 | Variable | Meaning |
 |---|---|
 | `GRIST_ENCRYPTION_FEATURE_ENABLED` | `true` lets users create encrypted documents ("Add new" › "Create encrypted document"). |
-| `GRIST_ENCRYPTION_PROVIDER` | The key provider (see "Key providers"), required when encrypted documents are enabled. Each has its settings below. |
+| `GRIST_ENCRYPTION_PROVIDER` | The key provider: `lasuite` or `mock` (see "Key providers"), required when encrypted documents are enabled. Each has its settings below. `lasuite` requires users to sign in with OIDC (`GRIST_OIDC_IDP_*`, and no other login system): the server refuses to start otherwise. |
+| `GRIST_ENCRYPTION_LASUITE_VAULT_URL` | `lasuite`: origin of the encryption service's vault (its `client.js` is loaded from there). |
+| `GRIST_ENCRYPTION_LASUITE_INTERFACE_URL` | `lasuite`: origin of the encryption service's interface (onboarding, key backup...). |
 | `GRIST_ENCRYPTION_MOCK_KEY` | `mock`: the hardcoded key (64 hex characters; a default is used otherwise). The `mock` provider is a stand-in using it for everyone. **No security at all: for tests and development only**, refused when `NODE_ENV=production` (as in Grist's images). |
 | `GRIST_ENCRYPTION_ALLOWED_WIDGETS` | Comma-separated URL prefixes of custom widgets allowed in encrypted documents (e.g. `https://widgets.example.com/`), besides those Grist serves itself. Widgets see the content of the documents they're in. |
 | `GRIST_ENCRYPTION_MAX_DOC_SIZE_MB` | The maximum size of an encrypted document on the server (its history, snapshots and attachments, all encrypted), for sites whose plan doesn't limit the size of documents. No limit when unset. When the plan sets limits, its data and attachments limits apply together, since the server can't tell them apart. |
 | `GRIST_ENCRYPTION_ASSISTANT` | An AI service for the formula assistant of encrypted documents, which browsers call directly, as JSON: `{"endpoint": "https://…/v1/chat/completions", "model": "…", "provider": "…", "sovereign": true, "auth": "user-key"}` (an OpenAI-compatible endpoint allowing calls from browsers; `auth` is `user-key` for users to give their own API key, kept in their browser, or `none`). No formula assistant in encrypted documents when unset. |
 
 The configuration is checked on startup: mistakes stop the server rather than break pages.
+
+With the `lasuite` provider, users are identified to the encryption service by their OIDC subject (`sub`), which Grist links to the user on their first OIDC sign-in (for all OIDC sign-ins, not only for encrypted documents; a user already linked to another subject, e.g. from another identity provider, keeps it). As for Docs and Drive, the encryption service and Grist must share the identity provider (an `encryption` client in the same realm): see `docker/encryption-dev/` for a local setup, with both the mock and the real service.
+
+Users see whether they enabled encryption on their account page (Encryption › Status), where they can also enable it, or manage it in the provider's own interface when it has one.
 
 A document is encrypted from its creation (`options.encryption = {version: 1}`), or converted later by an owner (see "Whole-document operations"): this option can't be changed through the API.
 
@@ -23,7 +29,7 @@ A provider holds users' keys and does the cryptography with them; Grist stores a
 
 **The contract** is `IKeyVault` (`app/common/encryption/EncryptionCrypto.ts`), in the browser:
 
-- `hasKeys()`: whether the user can use encryption on this device;
+- `hasKeys()`, and optionally `openOnboarding()` / `openSettings()`: whether the user can use encryption on this device, and the provider's own setup and settings (shown by Grist when needed);
 - `getRegisteredUsers(ids)`: which members can be given keys (those who set up encryption);
 - `createDocumentKey(recipients)` / `shareDocumentKey(myKey, recipients)`: a new document key, or the caller's copy of an existing one, wrapped for each recipient (opaque bytes and a key version, stored by the server in `doc_encryption_key_wraps`, and handed back to that member only);
 - `encrypt(data, myKey)` / `decrypt(data, myKey)`: with the caller's copy of a key;
@@ -31,10 +37,11 @@ A provider holds users' keys and does the cryptography with them; Grist stores a
 
 The server needs little of a provider (`app/server/lib/encryption/encryptionProviders.ts`): its settings, read and checked at startup and handed to browsers, and how it identifies a Grist user (`userIdFor()`, the `vaultUserId` browsers wrap keys for).
 
-**Adding a provider**: its settings in `EncryptionProviderConfig` (`app/common/gristUrls.ts`), its server side in `encryptionProviders.ts`, its vault in `app/client/encryption/providers/` (created in `makeKeyVault()`, `app/client/encryption/keyVaults.ts`), each with its tests. The end-to-end tests run with the `mock` one.
+**Adding a provider**: its settings in `EncryptionProviderConfig` (`app/common/gristUrls.ts`), its server side in `encryptionProviders.ts`, its vault in `app/client/encryption/providers/` (created in `makeKeyVault()`, `app/client/encryption/keyVaults.ts`), each with its tests. The `lasuite` provider is tested against a stand-in for the service's SDK (`test/client/encryption/lasuiteProvider.ts`); the end-to-end tests run with the `mock` one.
 
 **The providers:**
 
+- `lasuite`: the LaSuite encryption service ([suitenumerique/encryption](https://github.com/suitenumerique/encryption)). Each user has their own key pair in its vault (a browser iframe of its own origin), with its recovery phrase, device transfer, recovery team and emergency access; users are known by their OIDC subject, so Grist and the service share the identity provider.
 - `mock`: a stand-in, with one hardcoded key for everyone, for tests and development.
 
 ## Architecture
@@ -152,6 +159,7 @@ What works differently:
 - The server is trusted to say who the members are: a server adding an account of its own as a member would get keys given to it. It can't change which keys exist, nor which columns are private (see "What members record"). It could serve an older snapshot (with older records), as any storage could.
 - Importing from Google Drive relies on the server too: it makes the access token the browser downloads the file with, so it could read the file with it.
 - Respondents fill forms in a page the server serves: a server changing that page could read their answers before they're encrypted.
+- With the `lasuite` provider, the encryption service's `client.js` runs in Grist's pages: it is trusted as Grist's own code is (its vault, holding users' keys, stays in an iframe of its own origin).
 - Converting a document is atomic thanks to its file being replaced once the home database is updated: if the doc worker loses its disk between the two, the document can't be opened (the window is a few milliseconds).
 - Converting a document deletes its earlier versions in the storage; copies of it made earlier (e.g. downloads, or backups outside of Grist) aren't.
 - Volatile formulas (`NOW()`, `TODAY()`...) aren't refreshed when a document is opened, only when something they depend on changes.
@@ -163,5 +171,6 @@ What works differently:
 - `test/common/EncryptionKeys.ts`: the keys, the mock provider, and what gets encrypted.
 - `test/server/lib/encryption/LocalActiveDoc.ts`: collaboration (including the ordering of concurrent changes, changes arriving out of order, lost answers), key replacement while members edit, private columns and tables and what reveals them (summaries, filters, comments, choices, attachments), making columns public again, attachments, imports, snapshots by members without keys, changes from modified clients, snapshots saved with key changes, restoring and exporting, suggestions and forms, against an in-memory relay.
 - `test/server/lib/encryption/EncryptionRelay.ts`: the server side, its configuration, access checks, storage, transfers by parts, size limits, key changes with their snapshot (and undoing them if they didn't make it to the history), restoring, locks, suggestions, forms and their inbox, and converting documents to and from encryption (including interrupted conversions).
+- `test/client/encryption/lasuiteProvider.ts`: the `lasuite` provider, against a stand-in for the service's SDK.
 - `test/client/encryption/widgetPolicy.ts`: which custom widgets encrypted documents may use.
 - `test/nbrowser/EncryptedDocuments.ts`: end to end in the browser (with the `mock` provider), including private columns and tables, attachments, imports and exports, forms, suggestions, converting, restoring and duplicating documents.

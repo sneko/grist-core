@@ -1102,6 +1102,16 @@ describe("EncryptedDocuments", function() {
       await gu.sendKeys(Key.ESCAPE);
     });
   });
+
+  describe("account", function() {
+    it("shows whether encryption is enabled on the account", async function() {
+      await gu.session().user("user1").teamSite.login();
+      await gu.openProfileSettingsPage();
+      assert.equal(await driver.findWait(".test-account-page-encryption-status", 5000).getText(), "Enabled");
+      // (The stand-in has no setup nor settings of its own to open.)
+      assert.isFalse(await driver.find(".test-account-page-encryption-manage").isPresent());
+    });
+  });
 });
 
 async function openSharingDialog() {

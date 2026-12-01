@@ -110,7 +110,11 @@ describe("encryption/EncryptionRelay", function() {
 
   describe("configuration", function() {
     let env: testUtils.EnvironmentSnapshot;
-    beforeEach(() => { env = new testUtils.EnvironmentSnapshot(); });
+    beforeEach(() => {
+      env = new testUtils.EnvironmentSnapshot();
+      // (Real providers know users by their OIDC subject: Grist must sign them in with OIDC.)
+      process.env.GRIST_OIDC_IDP_ISSUER = "https://idp.example.com";
+    });
     afterEach(() => { env.restore(); });
 
     it("uses the provider GRIST_ENCRYPTION_PROVIDER names, with its own settings", function() {
@@ -120,7 +124,17 @@ describe("encryption/EncryptionRelay", function() {
       delete process.env.GRIST_ENCRYPTION_PROVIDER;
       assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_PROVIDER must name who holds users' keys/);
       process.env.GRIST_ENCRYPTION_PROVIDER = "other";
-      assert.throws(() => getEncryptionClientConfig(), /unknown provider "other" \(known: mock\)/);
+      assert.throws(() => getEncryptionClientConfig(), /unknown provider "other" \(known: lasuite, mock\)/);
+      process.env.GRIST_ENCRYPTION_PROVIDER = "lasuite";
+      assert.throws(() => getEncryptionClientConfig(), /"lasuite" encryption provider requires GRIST_ENCRYPTION_LASUITE_VAULT_URL/);
+      process.env.GRIST_ENCRYPTION_LASUITE_VAULT_URL = "https://vault.example.com";
+      process.env.GRIST_ENCRYPTION_LASUITE_INTERFACE_URL = "https://interface.example.com";
+      assert.deepEqual(getEncryptionClientConfig(), {
+        provider: { kind: "lasuite", vaultUrl: "https://vault.example.com", interfaceUrl: "https://interface.example.com" },
+      });
+      // The LaSuite service's settings are origins.
+      process.env.GRIST_ENCRYPTION_LASUITE_VAULT_URL = "https://vault.example.com/client.js";
+      assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_LASUITE_VAULT_URL must be an origin/);
       process.env.GRIST_ENCRYPTION_PROVIDER = "mock";
       process.env.NODE_ENV = "development";
       assert.deepEqual(getEncryptionClientConfig(), { provider: { kind: "mock" } });
@@ -128,6 +142,36 @@ describe("encryption/EncryptionRelay", function() {
       assert.deepEqual(getEncryptionClientConfig(), { provider: { kind: "mock", key: "ab".repeat(32) } });
       process.env.GRIST_ENCRYPTION_MOCK_KEY = "not-hex";
       assert.throws(() => getEncryptionClientConfig(), /GRIST_ENCRYPTION_MOCK_KEY must be 64 hex characters/);
+    });
+
+    it("requires users to sign in with OIDC for providers that know them by their subject", function() {
+      process.env.GRIST_ENCRYPTION_FEATURE_ENABLED = "true";
+      process.env.NODE_ENV = "development";
+      process.env.GRIST_ENCRYPTION_LASUITE_VAULT_URL = "https://vault.example.com";
+      process.env.GRIST_ENCRYPTION_LASUITE_INTERFACE_URL = "https://interface.example.com";
+      delete process.env.GRIST_OIDC_IDP_ISSUER;
+      process.env.GRIST_ENCRYPTION_PROVIDER = "lasuite";
+      assert.throws(() => getEncryptionClientConfig(), /"lasuite" encryption provider requires users to sign in with OIDC/);
+      // The stand-in doesn't: tests sign users in otherwise.
+      process.env.GRIST_ENCRYPTION_PROVIDER = "mock";
+      assert.equal(getEncryptionClientConfig()?.provider.kind, "mock");
+      process.env.GRIST_OIDC_IDP_ISSUER = "https://idp.example.com";
+      process.env.GRIST_ENCRYPTION_PROVIDER = "lasuite";
+      assert.equal(getEncryptionClientConfig()?.provider.kind, "lasuite");
+      // Configured, but not how users sign in: another login system, or the test login.
+      process.env.GRIST_LOGIN_SYSTEM_TYPE = "saml";
+      assert.throws(() => getEncryptionClientConfig(), /requires users to sign in with OIDC/);
+      process.env.GRIST_LOGIN_SYSTEM_TYPE = "oidc";
+      assert.equal(getEncryptionClientConfig()?.provider.kind, "lasuite");
+      // Signing in with getgrist.com comes first, unless OIDC is chosen.
+      process.env.GRIST_GETGRISTCOM_SECRET = "secret";
+      assert.equal(getEncryptionClientConfig()?.provider.kind, "lasuite");
+      delete process.env.GRIST_LOGIN_SYSTEM_TYPE;
+      assert.throws(() => getEncryptionClientConfig(), /requires users to sign in with OIDC/);
+      delete process.env.GRIST_GETGRISTCOM_SECRET;
+      assert.equal(getEncryptionClientConfig()?.provider.kind, "lasuite");
+      process.env.GRIST_TEST_LOGIN = "1";
+      assert.throws(() => getEncryptionClientConfig(), /requires users to sign in with OIDC/);
     });
 
     it("gives browsers the custom widgets allowed in encrypted documents", function() {
@@ -175,10 +219,24 @@ describe("encryption/EncryptionRelay", function() {
       assert.isNull(encryptionUserIdFor(signedInWithOIDC));
       process.env.GRIST_ENCRYPTION_FEATURE_ENABLED = "true";
       process.env.NODE_ENV = "development";
+      // The LaSuite service knows users by their OIDC subject only.
+      process.env.GRIST_ENCRYPTION_PROVIDER = "lasuite";
+      process.env.GRIST_ENCRYPTION_LASUITE_VAULT_URL = "https://vault.example.com";
+      process.env.GRIST_ENCRYPTION_LASUITE_INTERFACE_URL = "https://interface.example.com";
+      assert.equal(encryptionUserIdFor(signedInWithOIDC), "sub-7");
+      assert.isNull(encryptionUserIdFor(otherwise));
+      assert.isNull(encryptionUserIdFor(null));
       // The stand-in knows everyone, whatever their sign-in.
+      process.env.GRIST_ENCRYPTION_PROVIDER = "mock";
       assert.equal(encryptionUserIdFor(signedInWithOIDC), "sub-7");
       assert.equal(encryptionUserIdFor(otherwise), "grist-user-8");
       assert.isNull(encryptionUserIdFor(null));
+    });
+
+    it("gives the account page the id the provider knows the user by", async function() {
+      // (The stand-in knows users without an OIDC subject by their Grist id.)
+      const profile = await owner.getUserProfile();
+      assert.equal(profile.encryptionUserId, `grist-user-${profile.id}`);
     });
 
     it("refuses encrypted documents when they're not enabled", async function() {

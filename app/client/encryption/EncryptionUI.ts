@@ -32,6 +32,7 @@ import type { IDocEncryption, KeyGrantResult, WaitingAnswers } from "app/client/
 import type { ColumnRec } from "app/client/models/entities/ColumnRec";
 import type { TableRec } from "app/client/models/entities/TableRec";
 import type { ViewRec } from "app/client/models/entities/ViewRec";
+import type { IKeyVault } from "app/common/encryption/EncryptionCrypto";
 
 const t = makeT("EncryptionUI");
 
@@ -244,6 +245,35 @@ function editAudience(encryption: IDocEncryption, target: PrivacyTarget) {
       },
     };
   });
+}
+
+/**
+ * Whether the user enabled encryption on their account, for the account page (see AccountPage),
+ * with what can be done about it: enable it (without having to open or encrypt a document), or
+ * manage it with the key provider.
+ */
+export function watchAccountEncryption(owner: MultiHolder, encryptionUserId: string | undefined) {
+  const config = getGristConfig().encryption;
+  const status = Observable.create<"loading" | "enabled" | "disabled" | "unavailable">(owner, "loading");
+  let vault: IKeyVault | undefined;
+  const refresh = async () => {
+    vault = vault ?? await (await loadEncryption()).getKeyVault(config!, encryptionUserId ?? null);
+    const enabled = await vault.hasKeys();
+    if (!owner.isDisposed()) { status.set(enabled ? "enabled" : "disabled"); }
+  };
+  if (config) {
+    refresh().catch((e) => {
+      console.warn("[encryption] Could not reach the key provider", e);
+      if (!owner.isDisposed()) { status.set("unavailable"); }
+    });
+  }
+  return {
+    status,
+    canEnable: () => Boolean(vault?.openOnboarding),
+    enable: () => { vault?.openOnboarding?.().then(refresh).catch(reportError); },
+    canManage: () => Boolean(vault?.openSettings),
+    manage: () => vault?.openSettings?.(),
+  };
 }
 
 /** Tells who got access to keys, and who couldn't (members who haven't enabled encryption). */

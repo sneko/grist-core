@@ -1074,9 +1074,19 @@ export interface EncryptionClientConfig {
 
 /**
  * The provider of users' encryption keys (GRIST_ENCRYPTION_PROVIDER), with its own settings:
+ *  - "lasuite": the LaSuite encryption service (https://github.com/suitenumerique/encryption),
+ *    the one LaSuite Docs and Drive use, whose vault holds users' keys in an iframe of its own
+ *    origin;
  *  - "mock": a stand-in with a hardcoded key, for tests and development only (no security).
  */
-export type EncryptionProviderConfig = MockEncryptionProviderConfig;
+export type EncryptionProviderConfig = LaSuiteEncryptionProviderConfig | MockEncryptionProviderConfig;
+
+export interface LaSuiteEncryptionProviderConfig {
+  kind: "lasuite";
+  // Origins of the service's vault (its client.js is loaded from there) and of its interface.
+  vaultUrl: string;
+  interfaceUrl: string;
+}
 
 export interface MockEncryptionProviderConfig {
   kind: "mock";

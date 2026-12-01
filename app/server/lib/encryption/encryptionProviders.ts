@@ -5,10 +5,11 @@
  * The server never holds keys: it stores documents' keys only as the provider wrapped them for each
  * member, and relays ciphertext. What it needs from a provider is little:
  *  - its settings, read and checked when the server starts, then handed to browsers;
+ *  - whether it requires users to sign in with OIDC (checked when the server starts);
  *  - how the provider knows a Grist user (`userIdFor`), which browsers use to give them keys.
  *
  * Adding a provider: an entry here, its settings in EncryptionProviderConfig, and its key vault in
- * the browser, each tested.
+ * app/client/encryption/providers (registered in app/client/encryption/keyVaults.ts), each tested.
  */
 import { EncryptionProviderConfig } from "app/common/gristUrls";
 import { UserOptions } from "app/common/UserAPI";
@@ -22,6 +23,11 @@ export interface ProviderUser {
 }
 
 export interface ServerEncryptionProvider {
+  /**
+   * Whether users must sign in to Grist with OIDC (GRIST_OIDC_IDP_*): the provider knows them by
+   * their OIDC subject, and signs them in with the same identity provider.
+   */
+  requiresOidc: boolean;
   /**
    * Reads and checks the provider's settings (in GRIST_ENCRYPTION_* variables, or the "encryption"
    * section of the settings). Throws when they're missing or wrong.
@@ -38,6 +44,41 @@ let _warnedAboutMock = false;
 
 export const encryptionProviders: Record<EncryptionProviderConfig["kind"], ServerEncryptionProvider> = {
   /**
+   * The LaSuite encryption service. Users are known to it by their OIDC subject (`sub`), which
+   * Grist links to the user on their first OIDC sign-in, so Grist and the service must share the
+   * identity provider, as LaSuite Docs and Drive do.
+   */
+  lasuite: {
+    readConfig(section) {
+      const settings = section.section("lasuite");
+      const vaultUrl = settings.flag("vaultUrl").readString({
+        envVar: "GRIST_ENCRYPTION_LASUITE_VAULT_URL",
+      });
+      const interfaceUrl = settings.flag("interfaceUrl").readString({
+        envVar: "GRIST_ENCRYPTION_LASUITE_INTERFACE_URL",
+      });
+      if (!vaultUrl || !interfaceUrl) {
+        throw new Error("The \"lasuite\" encryption provider requires GRIST_ENCRYPTION_LASUITE_VAULT_URL and " +
+          "GRIST_ENCRYPTION_LASUITE_INTERFACE_URL (the origins of the LaSuite encryption service's vault and " +
+          "interface)");
+      }
+      const origins = [
+        ["GRIST_ENCRYPTION_LASUITE_VAULT_URL", vaultUrl], ["GRIST_ENCRYPTION_LASUITE_INTERFACE_URL", interfaceUrl],
+      ];
+      for (const [name, url] of origins) {
+        if (!/^https?:\/\/[^/]+\/?$/.test(url)) {
+          throw new Error(`${name} must be an origin, such as https://vault.example.com (got "${url}")`);
+        }
+      }
+      return { kind: "lasuite", vaultUrl, interfaceUrl };
+    },
+    userIdFor(user) {
+      return user.options?.authSubject ?? null;
+    },
+    requiresOidc: true,
+  },
+
+  /**
    * A stand-in with a hardcoded key: it exercises the whole flow (document keys, column keys,
    * rotation) but protects nothing. Refused in production. Users are known by their OIDC subject
    * when they have one, else by their Grist id, so that any sign-in works in tests.
@@ -46,7 +87,7 @@ export const encryptionProviders: Record<EncryptionProviderConfig["kind"], Serve
     readConfig(section) {
       if (process.env.NODE_ENV === "production") {
         throw new Error("The \"mock\" encryption provider provides no security, and can't be used in " +
-          "production (NODE_ENV=production)");
+          "production (NODE_ENV=production): use a real provider, such as \"lasuite\"");
       }
       if (!_warnedAboutMock) {
         _warnedAboutMock = true;
@@ -61,6 +102,7 @@ export const encryptionProviders: Record<EncryptionProviderConfig["kind"], Serve
     userIdFor(user) {
       return user.options?.authSubject ?? `grist-user-${user.id}`;
     },
+    requiresOidc: false,
   },
 };
 

@@ -8,9 +8,12 @@
  * Adding a provider: its settings in EncryptionProviderConfig, its server side in
  * app/server/lib/encryption/encryptionProviders.ts, and its vault in ./providers, created in makeKeyVault() below.
  */
+import { createLaSuiteKeyVault } from "app/client/encryption/providers/lasuite";
 import { createMockKeyVault } from "app/client/encryption/providers/mock";
+import { gristThemeObs } from "app/client/ui2018/theme";
 import { IKeyVault } from "app/common/encryption/EncryptionCrypto";
 import { EncryptionClientConfig, EncryptionProviderConfig } from "app/common/gristUrls";
+import { Theme } from "app/common/ThemePrefs";
 
 let _vault: Promise<IKeyVault> | undefined;
 let _vaultUserId: string | null | undefined;
@@ -30,11 +33,20 @@ export function getKeyVault(config: EncryptionClientConfig, vaultUserId: string 
 
 function makeKeyVault(provider: EncryptionProviderConfig, vaultUserId: string | null): Promise<IKeyVault> {
   switch (provider.kind) {
+    case "lasuite": return createLaSuiteKeyVault(provider, vaultUserId, {
+      current: interfaceTheme(gristThemeObs().get()),
+      onChange: listener => gristThemeObs().addListener(theme => listener(interfaceTheme(theme))),
+    });
     case "mock": return createMockKeyVault(provider);
     default: {
       // (A provider the server knows but this client doesn't: a mismatch between them.)
-      const unknown: never = provider.kind;
-      return Promise.reject(new Error(`Unknown encryption provider: ${unknown}`));
+      const unknown: never = provider;
+      return Promise.reject(new Error(`Unknown encryption provider: ${(unknown as { kind: string }).kind}`));
     }
   }
+}
+
+// The LaSuite encryption service's interface uses Cunningham themes: match Grist's light or dark appearance.
+function interfaceTheme(theme: Theme): string {
+  return theme.appearance === "dark" ? "dark" : "default";
 }

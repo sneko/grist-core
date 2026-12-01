@@ -65,7 +65,7 @@ import { pickDocLocale } from "app/common/Locales";
 import { User } from "app/common/User";
 
 import { Semaphore } from "async-mutex";
-import { Disposable, dom, Emitter } from "grainjs";
+import { Disposable, dom, Emitter, Observable } from "grainjs";
 import isEqual from "lodash/isEqual";
 import omit from "lodash/omit";
 import uniqBy from "lodash/uniqBy";
@@ -236,7 +236,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
       const vault = await getKeyVault(config, openResult.user.vaultUserId);
       timings.step("load encryption service");
       while (!await vault.hasKeys()) {
-        await promptKeySetup(cancellation);
+        await promptKeySetup(vault, cancellation);
       }
       timings.step("check keys");
 
@@ -1264,7 +1264,7 @@ export class SetupCancelledError extends Error {
 export async function ensureVaultKeys(vault: IKeyVault, purpose: "open" | "encrypt" = "open"): Promise<void> {
   const cancellation = new Cancellation();
   try {
-    while (!await vault.hasKeys()) { await promptKeySetup(cancellation, purpose); }
+    while (!await vault.hasKeys()) { await promptKeySetup(vault, cancellation, purpose); }
   } finally {
     cancellation.dispose();
   }
@@ -1272,22 +1272,40 @@ export async function ensureVaultKeys(vault: IKeyVault, purpose: "open" | "encry
 
 /**
  * Shows a dialog until the user has set up their encryption keys with the key provider (or gives
- * up): once done there, they check again.
+ * up). If the provider has a setup of its own, it opens from the dialog, which closes as soon as
+ * the setup is done; otherwise, once done there, they check again.
  */
-function promptKeySetup(cancellation: Cancellation, purpose: "open" | "encrypt" = "open"): Promise<void> {
+function promptKeySetup(vault: IKeyVault, cancellation: Cancellation,
+  purpose: "open" | "encrypt" = "open"): Promise<void> {
   return new Promise((resolve, reject) => {
     modal((ctl, owner) => {
       cancellation.whenCancelled.catch((e: Error) => {
         if (!owner.isDisposed()) { ctl.close(); }
         reject(e);
       });
+      const busy = Observable.create(owner, false);
+      const setUp = async () => {
+        busy.set(true);
+        try {
+          if (await vault.openOnboarding!() || await vault.hasKeys()) {
+            ctl.close();
+            resolve();
+          }
+        } finally {
+          if (!owner.isDisposed()) { busy.set(false); }
+        }
+      };
       return [
         cssModalTitle(t("Enable encryption")),
         cssModalBody(purpose === "encrypt" ?
           t("To encrypt a document, first enable encryption on your account.") :
           t("This document is encrypted. You must enable encryption on your account to access it.")),
         cssModalButtons(
-          bigPrimaryButton(t("Check again"), dom.on("click", () => { ctl.close(); resolve(); })),
+          vault.openOnboarding ?
+            bigPrimaryButton(t("Enable encryption"), dom.boolAttr("disabled", busy),
+              dom.on("click", () => { setUp().catch(reportError); })) :
+            // (Without the provider's setup at hand: once done elsewhere, check again.)
+            bigPrimaryButton(t("Check again"), dom.on("click", () => { ctl.close(); resolve(); })),
           bigBasicButton(t("Cancel"), dom.on("click", () => {
             ctl.close();
             reject(purpose === "encrypt" ? new SetupCancelledError() :

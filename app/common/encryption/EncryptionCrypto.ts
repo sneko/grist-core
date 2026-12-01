@@ -27,6 +27,13 @@ export interface KeyRecipient {
 export interface IKeyVault {
   /** Whether the current user has encryption keys available on this device. */
   hasKeys(): Promise<boolean>;
+  /**
+   * Opens the provider's setup of the user's keys, if it has one (e.g. in its own interface):
+   * resolves with whether it was completed.
+   */
+  openOnboarding?(): Promise<boolean>;
+  /** Opens the provider's settings of the user's encryption (keys, devices, backup), if any. */
+  openSettings?(): void;
   /** Which of these users have registered encryption keys (and so can receive a document key). */
   getRegisteredUsers(vaultUserIds: string[]): Promise<Set<string>>;
   /** Mints a new document key, wrapped for each recipient. Returns wraps keyed by vaultUserId. */
