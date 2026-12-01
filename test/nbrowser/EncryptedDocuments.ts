@@ -1,7 +1,12 @@
 /**
- * Encrypted documents, in the browser: creation, editing, and the guarantee that the server only
- * ever stores ciphertext. Uses the mock provider (hardcoded key) in place of a real key provider.
+ * Encrypted documents, in the browser: creation, editing, private columns and tables, and the
+ * guarantee that the server only ever stores ciphertext. Uses the mock provider (hardcoded key) in
+ * place of a real key provider.
  */
+import { decryptBundle, decryptSnapshot } from "app/common/encryption/EncryptedPayloads";
+import { MockKeyVault } from "app/common/encryption/EncryptionCrypto";
+import { DOC_SCOPE } from "app/common/encryption/EncryptionTypes";
+import { Keyring } from "app/common/encryption/Keyring";
 import { UserAPI } from "app/common/UserAPI";
 import { SQLiteDB } from "app/server/lib/SQLiteDB";
 import * as gu from "test/nbrowser/gristUtils";
@@ -48,6 +53,35 @@ describe("EncryptedDocuments", function() {
     } finally {
       await db.close();
     }
+  }
+
+  /**
+   * What the server stores for a document, decrypted with the document keys only (the mock vault's
+   * key is known): what any member of the document could read.
+   */
+  async function readableWithDocKeys(docId: string): Promise<string> {
+    const keys = (await (await server.getDatabase()).connection.query(
+      "SELECT key_id AS \"keyId\", scope, action_num AS \"actionNum\" FROM doc_encryption_keys WHERE doc_id = ?",
+      [docId]));
+    const docKeys = keys.filter((k: any) => k.scope === DOC_SCOPE);
+    // Any member's copy of a key can be unwrapped by anyone knowing the mock vault's key.
+    const wraps = await (await server.getDatabase()).connection.query(
+      "SELECT key_id AS \"keyId\", wrapped_key AS \"wrappedKey\" FROM doc_encryption_key_wraps WHERE doc_id = ?",
+      [docId]);
+    const keyring = new Keyring(new MockKeyVault(), async () => { throw new Error("no fetching"); }, {
+      keys: keys.map((k: any) => ({ ...k, current: true, rotateOnNextEdit: false })),
+      myKeys: docKeys.map((k: any) => ({
+        keyId: k.keyId, userId: 0, keyVersion: 1,
+        wrappedKey: wraps.find((w: any) => w.keyId === k.keyId).wrappedKey,
+      })),
+      bindings: [],
+    });
+    const { actions, snapshots } = await storedPayloads(docId);
+    const parts: unknown[] = [];
+    for (const a of actions) { parts.push(await decryptBundle(keyring, a.keyId, a.payload)); }
+    for (const s of snapshots) { parts.push(await decryptSnapshot(keyring, s.keyId, s.payload)); }
+    // (Without what's still encrypted, as random base64 text may contain what tests look for.)
+    return JSON.stringify(parts).replace(/"(data|check|wrappedKey)":"[^"]*"/g, "");
   }
 
   async function allStoredText(docId: string): Promise<string> {
@@ -120,7 +154,8 @@ describe("EncryptedDocuments", function() {
     });
 
     it("hides what the server can't do for encrypted documents", async function() {
-      // No automations, nor access rules (they would need the server to read the data).
+      // No automations (they would need the server to read the data). Access rules only explain
+      // how access works (see "explains access on the Access Rules page").
       assert.isFalse(await driver.find(".test-tools-automations").isPresent());
       assert.isFalse(await driver.find(".test-tools-access-rules-trigger").isPresent());
       // Sharing: no server-side copies nor downloads.
@@ -135,4 +170,382 @@ describe("EncryptedDocuments", function() {
         /must remain restricted/);
     });
   });
+
+  describe("private columns and tables", function() {
+    let docId: string;
+    const editor = gu.translateUser("user2");
+    const other = gu.translateUser("user3");
+    let ownerWindow: string;
+    let editorWindow: string;
+    let otherWindow: string;
+
+    /** Opens the document in a new window, as the given user (windows don't share logins). */
+    async function openInNewWindow(user: gu.TestUser, options: { wait?: boolean } = {}) {
+      await driver.switchTo().newWindow("tab");
+      const session = await gu.session().user(user).teamSite.addLogin();
+      await session.loadDoc(`/doc/${docId}`, { wait: false });
+      if (options.wait !== false) { await gu.waitForDocToLoad(ENGINE_LOAD_MS); }
+      return driver.getWindowHandle();
+    }
+
+    async function switchTo(window: string) {
+      await driver.switchTo().window(window);
+    }
+
+    before(async function() {
+      const ws = (await ownerApi.getOrgWorkspaces("current"))[0].id;
+      docId = await ownerApi.newDoc({ name: "Staff", options: { encryption: { version: 1 } } }, ws);
+      cleanup.addAfterAll(() => ownerApi.deleteDoc(docId));
+      await ownerApi.updateDocPermissions(docId, { users: { [editor.email]: "editors", [other.email]: "editors" } });
+
+      // The owner sets up the document.
+      ownerWindow = await driver.getWindowHandle();
+      await owner.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await gu.sendActions([
+        ["AddTable", "Staff", [
+          { id: "Name", type: "Text", isFormula: false },
+          { id: "Salary", type: "Numeric", isFormula: false },
+          { id: "Bonus", type: "Numeric", isFormula: false },
+          { id: "Total", type: "Numeric", isFormula: true, formula: "$Salary + $Bonus" },
+        ]],
+        ["BulkAddRecord", "Staff", [null, null], { Name: ["Ana", "Ben"], Salary: [52100, 61300], Bonus: [700, 900] }],
+      ]);
+      await giveDocKeyToMembers();
+      editorWindow = await openInNewWindow("user2");
+      await gu.openPage("Staff");
+      await switchTo(ownerWindow);
+    });
+
+    after(async function() {
+      for (const window of [otherWindow, editorWindow]) {
+        if (window) {
+          await switchTo(window);
+          await driver.close();
+        }
+      }
+      await switchTo(ownerWindow);
+    });
+
+    it("lets the owner make a column private to some members", async function() {
+      await switchTo(ownerWindow);
+      await gu.openPage("Staff");
+      await gu.waitForServer();
+      await gu.openColumnPanel("Salary");
+      // (Close notifications, which may cover the button.)
+      for (const close of await driver.findAll(".test-notifier-toast-close")) { await close.click(); }
+      await driver.findWait(".test-column-make-private", 2000).click();
+      await driver.findContentWait(".test-modal-dialog label", new RegExp(`^${editor.name} `), 5000).click();
+      await driver.find(".test-modal-confirm").click();
+      await gu.waitForServer();
+      await driver.findWait(".test-column-private", 5000);
+      // Who can read it, the owner first noted as such.
+      await gu.waitToPass(async () => {
+        const audience = await driver.findAll(".test-column-audience-member", e => e.getText());
+        assert.include(audience, "Chimpy (you)");
+      }, 5000);
+      assert.isTrue(await gu.getColumnHeader({ col: "Salary" }).find(".test-column-private-marker").isPresent());
+      assert.isTrue(await gu.getColumnHeader({ col: "Total" }).find(".test-column-private-marker").isPresent());
+      assert.isFalse(await gu.getColumnHeader({ col: "Bonus" }).find(".test-column-private-marker").isPresent());
+    });
+
+    it("shows private values only to members who can read them", async function() {
+      // The editor was chosen: they still see everything.
+      await switchTo(editorWindow);
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Name", "Salary", "Total"], rowNums: [1] }),
+          ["Ana", "52100", "52800"]);
+      }, 10000);
+
+      // The other member wasn't: they see locks.
+      otherWindow = await openInNewWindow("user3");
+      await gu.openPage("Staff");
+      assert.deepEqual(
+        await gu.getVisibleGridCells({ cols: ["Name", "Salary", "Bonus", "Total"], rowNums: [1, 2] }),
+        ["Ana", "🔒", "700", "🔒", "Ben", "🔒", "900", "🔒"]);
+    });
+
+    it("never gives private values to the server, even under the document key", async function() {
+      const readable = await readableWithDocKeys(docId);
+      assert.include(readable, "Ana");
+      for (const secret of ["52100", "61300", "52800", "62200"]) {
+        assert.notInclude(readable, secret);
+      }
+    });
+
+    it("refuses edits needing a calculation the member can't do", async function() {
+      // Bonus is used by Total, which uses Salary: this member can't recompute it. They're told
+      // so as they start typing, and its cells show it, as locked ones do.
+      assert.equal(await gu.getCell({ col: "Bonus", rowNum: 1 }).getCssValue("cursor"), "not-allowed");
+      assert.notEqual(await gu.getCell({ col: "Name", rowNum: 1 }).getCssValue("cursor"), "not-allowed");
+      await gu.wipeToasts();
+      await gu.getCell({ col: "Bonus", rowNum: 1 }).click();
+      await driver.sendKeys("1");
+      await gu.waitToPass(async () => {
+        assert.match((await gu.getToasts()).join("\n"),
+          /used by a calculation you don't have access to.*has to be changed by a member/s);
+      }, 5000);
+      assert.isFalse(await driver.find(".cell_editor").isPresent());
+      assert.equal(await gu.getCell({ col: "Bonus", rowNum: 1 }).getText(), "700");
+      // Changes made without the editor (e.g. pasting, clearing) are refused all the same.
+      await gu.wipeToasts();
+      await driver.sendKeys(Key.DELETE);
+      await gu.waitToPass(async () => {
+        assert.match((await gu.getToasts()).join("\n"), /used by a calculation you don't have access to/);
+      }, 5000);
+      assert.equal(await gu.getCell({ col: "Bonus", rowNum: 1 }).getText(), "700");
+
+      // Private values can't be edited at all.
+      await gu.wipeToasts();
+      await gu.getCell({ col: "Salary", rowNum: 1 }).click();
+      await driver.sendKeys(Key.ENTER);
+      await gu.waitToPass(async () => {
+        assert.match((await gu.getToasts()).join("\n"), /don't have access to this private column/);
+      }, 5000);
+      assert.isFalse(await driver.find(".cell_editor").isPresent());
+    });
+
+    it("lets the member edit what doesn't involve private values", async function() {
+      await gu.wipeToasts();
+      await gu.getCell({ col: "Name", rowNum: 1 }).click();
+      await gu.enterCell("Anna");
+      await gu.waitForServer();
+      await switchTo(ownerWindow);
+      await gu.waitToPass(async () => {
+        assert.equal(await gu.getCell({ col: "Name", rowNum: 1 }).getText(), "Anna");
+      }, 10000);
+    });
+
+    it("keeps private values private as they change", async function() {
+      await switchTo(editorWindow);
+      await gu.getCell({ col: "Salary", rowNum: 2 }).click();
+      await gu.enterCell("70000");
+      await gu.waitForServer();
+      await switchTo(ownerWindow);
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Salary", "Total"], rowNums: [2] }), ["70000", "70900"]);
+      }, 10000);
+      await switchTo(otherWindow);
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Name", "Salary", "Total"], rowNums: [1, 2] }),
+          ["Anna", "🔒", "🔒", "Ben", "🔒", "🔒"]);
+      }, 10000);
+      assert.notInclude(await readableWithDocKeys(docId), "70000");
+    });
+
+    it("only lets owners holding its key make the column public again", async function() {
+      // The editor holds the key, but isn't an owner: no such control for them.
+      await switchTo(editorWindow);
+      await gu.openColumnPanel("Salary");
+      await driver.findWait(".test-column-private", 5000);
+      assert.isFalse(await driver.find(".test-column-make-public").isPresent());
+      // The owner can. The other member then sees the values, without reloading.
+      await switchTo(ownerWindow);
+      await gu.openColumnPanel("Salary");
+      for (const close of await driver.findAll(".test-notifier-toast-close")) { await close.click(); }
+      await driver.findWait(".test-column-make-public", 5000).click();
+      await gu.waitForServer();
+      await driver.findWait(".test-column-make-private", 5000);
+      assert.isFalse(await gu.getColumnHeader({ col: "Total" }).find(".test-column-private-marker").isPresent());
+      await switchTo(otherWindow);
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Name", "Salary", "Total"], rowNums: [1, 2] }),
+          ["Anna", "52100", "52800", "Ben", "70000", "70900"]);
+      }, 10000);
+      assert.include(await readableWithDocKeys(docId), "70000");
+    });
+
+    it("lets the owner make a whole table private", async function() {
+      await switchTo(ownerWindow);
+      await gu.sendActions([
+        ["AddTable", "Payroll", [{ id: "Who", type: "Text", isFormula: false },
+          { id: "Amount", type: "Numeric", isFormula: false }]],
+        ["BulkAddRecord", "Payroll", [null, null], { Who: ["Ana", "Ben"], Amount: [3100, 4200] }],
+      ]);
+      // The other member sees it while it isn't private yet.
+      await switchTo(otherWindow);
+      await gu.openPage("Payroll");
+      await gu.waitToPass(async () => {
+        assert.equal(await gu.getCell({ col: "Who", rowNum: 1 }).getText(), "Ana");
+      }, 10000);
+      await switchTo(ownerWindow);
+      await gu.openPage("Payroll");
+      await gu.openWidgetPanel("data");
+      for (const close of await driver.findAll(".test-notifier-toast-close")) { await close.click(); }
+      await driver.findWait(".test-table-make-private", 5000).click();
+      // Readable by the owner and the editor.
+      await driver.findContentWait(".test-modal-dialog label", new RegExp(`^${editor.name} `), 5000).click();
+      await driver.find(".test-modal-confirm").click();
+      await driver.findWait(".test-table-private", 10000);
+      assert.includeMembers(await driver.findAll(".test-table-audience-member", e => e.getText()), ["Chimpy (you)"]);
+      // A column added later is private too, and its settings say why.
+      await gu.sendActions([["AddVisibleColumn", "Payroll", "Note", { type: "Text", isFormula: false }],
+        ["UpdateRecord", "Payroll", 1, { Note: "raise" }]]);
+      await gu.openColumnPanel("Note");
+      await driver.findWait(".test-column-private-table", 5000);
+      // The table shows a lock in its title, rather than one on each column, and so does its page
+      // (in the list of pages, and next to its name at the top).
+      assert.isTrue(await driver.find(".test-table-private-marker").isDisplayed());
+      assert.lengthOf(await driver.findAll(".test-column-private-marker"), 0);
+      const pagesWithLock = await driver.findAll(".test-treeview-itemHeader", async e =>
+        (await e.find(".test-page-private-marker").isPresent()) ? e.find(".test-docpage-label").getText() : null);
+      assert.deepEqual(pagesWithLock.filter(Boolean), ["Payroll"]);
+      assert.lengthOf(await driver.findAll(".test-page-private-marker"), 2);
+      await gu.openPage("Payroll");
+      await driver.find(".test-top-header .test-page-private-marker").mouseMove();
+      assert.equal(await driver.findWait(".test-tooltip", 2000).getText(),
+        "This page shows a private table: only some members have access to it.");
+      // It stays once the page's item is built again (e.g. after renaming the page).
+      await gu.renamePage("Payroll", "Payroll");
+      assert.lengthOf(await driver.findAll(".test-page-private-marker"), 2);
+      await gu.checkForErrors();
+
+      // A column of it can be restricted further, to some of the table's members (here, the owner
+      // alone): only that column gets a lock.
+      await gu.wipeToasts();
+      await driver.find(".test-column-make-private").click();
+      await driver.findWait(".test-modal-dialog", 2000);
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await driver.findAll(".test-modal-dialog label", e => e.getText()),
+          [`${editor.name} (${editor.email})`]);
+      }, 5000);
+      await driver.find(".test-modal-confirm").click();
+      await driver.findWait(".test-column-private-in-table", 10000);
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await driver.findAll(".test-column-private-marker",
+          e => e.findClosest(".column_name").getText()), ["Note"]);
+      }, 5000);
+
+      await switchTo(editorWindow);
+      await gu.openPage("Payroll");
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Who", "Amount", "Note"], rowNums: [1] }),
+          ["Ana", "3100", "🔒"]);
+      }, 10000);
+      // The other member sees it locked right away (values they had received before included),
+      // and still after opening it again.
+      await switchTo(otherWindow);
+      await gu.openPage("Payroll");
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Who", "Amount", "Note"], rowNums: [1, 2] }),
+          ["🔒", "🔒", "🔒", "🔒", "🔒", ""]);
+      }, 10000);
+      // Their columns have no lock of their own: all of the table is locked for them alike.
+      assert.lengthOf(await driver.findAll(".test-column-private-marker"), 0);
+      assert.notMatch((await gu.getToasts()).join("\n"), /given access/);
+      await driver.navigate().refresh();
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await gu.openPage("Payroll");
+      // (Making Note private saved its values encrypted, including empty ones.)
+      assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Who", "Amount", "Note"], rowNums: [1, 2] }),
+        ["🔒", "🔒", "🔒", "🔒", "🔒", "🔒"]);
+      const readable = await readableWithDocKeys(docId);
+      for (const secret of ["3100", "4200", "raise"]) {
+        assert.notInclude(readable, secret);
+      }
+    });
+
+    it("explains access on the Access Rules page", async function() {
+      // Members see private tables and columns, with who can read them.
+      await switchTo(otherWindow);
+      await driver.find(".test-tools-access-rules").click();
+      await driver.findWait(".test-acl-encrypted", 5000);
+      assert.match(await driver.find(".test-acl-encrypted").getText(), /server can't read its data/);
+      await driver.findContentWait(".test-acl-encrypted-target", /^Payroll$/, 5000);
+      assert.lengthOf(await driver.findAll(".test-acl-encrypted-no-access"), 2);
+
+      // Owners also see the members who can read, and get to the settings.
+      await switchTo(ownerWindow);
+      await driver.find(".test-tools-access-rules").click();
+      await driver.findContentWait(".test-acl-encrypted-target", /^Payroll$/, 5000);
+      await gu.waitToPass(async () => {
+        // (Those of the table, and those of its restricted column; owners always have access.)
+        assert.deepEqual((await driver.findAll(".test-acl-encrypted-member", e => e.getText())).sort(),
+          ["Chimpy (you)", "Chimpy (you)", "Support", "Support", editor.name].sort());
+      }, 5000);
+      await driver.find(".test-acl-encrypted-open").click();
+      await driver.findWait(".test-table-private", 5000);
+      await driver.find(".test-raw-data-close-button").click();
+      await gu.waitToPass(async () => assert.isFalse(await driver.find(".test-raw-data-close-button").isPresent()));
+
+      // A private column is listed too, and leads to the column's settings.
+      await gu.openPage("Staff");
+      await gu.openColumnPanel("Salary");
+      for (const close of await driver.findAll(".test-notifier-toast-close")) { await close.click(); }
+      await driver.findWait(".test-column-make-private", 5000).click();
+      await driver.find(".test-modal-confirm").click();
+      await driver.findWait(".test-column-private", 10000);
+      await driver.find(".test-tools-access-rules").click();
+      await driver.findContentWait(".test-acl-encrypted-target", /^Staff › Salary$/, 5000);
+      assert.deepEqual(await driver.findAll(".test-acl-encrypted-target", e => e.getText()),
+        ["Payroll", "Payroll › Note", "Staff › Salary"]);
+      await driver.findAll(".test-acl-encrypted-open").then(opens => opens[2].click());
+      await driver.findWait(".test-column-private", 5000);
+      assert.equal(await driver.find(".test-field-label").value(), "Salary");
+      await driver.find(".test-raw-data-close-button").click();
+    });
+
+    it("removes members from a table's restricted columns along with the table", async function() {
+      await switchTo(ownerWindow);
+      await gu.openPage("Payroll");
+      // The editor gets the restricted Note column too.
+      await gu.openColumnPanel("Note");
+      await gu.wipeToasts();
+      await driver.findWait(".test-column-change-audience", 5000).click();
+      await driver.findContentWait(".test-modal-dialog label", new RegExp(`^${editor.name} `), 5000).click();
+      await driver.find(".test-modal-confirm").click();
+      await gu.waitToPass(async () => {
+        assert.sameMembers(await driver.findAll(".test-column-audience-member", e => e.getText()),
+          ["Chimpy (you)", "Support", editor.name]);
+      }, 10000);
+      // They're told, and see it once they reload (values they had locked come with the document).
+      await switchTo(editorWindow);
+      await gu.waitToPass(async () => {
+        assert.match((await gu.getToasts()).join("\n"), /given access to more of this document/);
+      }, 10000);
+      assert.isTrue(await driver.findContent(".test-notifier-toast-custom-action", /Reload to see it/).isDisplayed());
+      // (Reloading as the editor: windows share their login with the last one opened.)
+      const session = await gu.session().user("user2").teamSite.addLogin();
+      await session.loadDoc(`/doc/${docId}`, { wait: false });
+      await gu.waitForDocToLoad(ENGINE_LOAD_MS);
+      await gu.openPage("Payroll");
+      await gu.waitToPass(async () => {
+        assert.equal(await gu.getCell({ col: "Note", rowNum: 1 }).getText(), "raise");
+      }, 10000);
+
+      // Removed from the table, they lose its restricted column too, and see it all locked.
+      await switchTo(ownerWindow);
+      await gu.openWidgetPanel("data");
+      await gu.wipeToasts();
+      await driver.findWait(".test-table-change-audience", 5000).click();
+      await driver.findContentWait(".test-modal-dialog label", new RegExp(`^${editor.name} `), 5000).click();
+      await driver.find(".test-modal-confirm").click();
+      await gu.waitToPass(async () => {
+        assert.sameMembers(await driver.findAll(".test-table-audience-member", e => e.getText()),
+          ["Chimpy (you)", "Support"]);
+      }, 10000);
+      await gu.openColumnPanel("Note");
+      await gu.waitToPass(async () => {
+        assert.sameMembers(await driver.findAll(".test-column-audience-member", e => e.getText()),
+          ["Chimpy (you)", "Support"]);
+      }, 10000);
+      await switchTo(editorWindow);
+      await gu.waitToPass(async () => {
+        assert.deepEqual(await gu.getVisibleGridCells({ cols: ["Who", "Amount", "Note"], rowNums: [1] }),
+          ["🔒", "🔒", "🔒"]);
+      }, 10000);
+    });
+  });
 });
+
+// Gives the document's key to its other members, from the owner's browser.
+async function giveDocKeyToMembers() {
+  const result = await driver.executeAsyncScript(`
+    const done = arguments[arguments.length - 1];
+    const session = window.gristDocPageModel.gristDoc.get().docComm.encryption;
+    session.listMembers()
+      .then(members => session.shareScope("doc", members.filter(m => m.userId !== session.userId)))
+      .then(r => done({ notReady: r.notReady.length })).catch(e => done({ error: String(e) }));
+  `) as any;
+  assert.deepEqual(result, { notReady: 0 });
+}

@@ -46,3 +46,14 @@
   border-left: 11px solid transparent;
   cursor: pointer;
 }
+
+/* Private values of encrypted documents, for members who can't read them. */
+.field_clip.field_locked {
+  color: var(--grist-theme-text-light, #929299);
+  cursor: not-allowed;
+}
+
+/* Values members can't change, as private formulas they can't compute use them. */
+.field_blocked, .field_blocked .field_clip {
+  cursor: not-allowed;
+}

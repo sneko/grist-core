@@ -10,10 +10,13 @@
  *     holding one to give them one). The owner opening a new document creates its key.
  *  3. Start the data engine in a Web Worker, and load the document into it (LocalActiveDoc).
  *  4. Follow changes from other browsers, as the server forwards them.
+ *
+ * It also offers what the rest of the client needs to manage private columns and tables (see
+ * EncryptionUI.ts).
  */
 import { Comm } from "app/client/components/Comm";
 import { getKeyVault } from "app/client/encryption/keyVaults";
-import { IDocEncryption } from "app/client/encryption/types";
+import { IDocEncryption, KeyGrantResult } from "app/client/encryption/types";
 import { WorkerEngine } from "app/client/encryption/WorkerEngine";
 import { makeT } from "app/client/lib/localization";
 import { reportError, reportMessage } from "app/client/models/errors";
@@ -22,10 +25,11 @@ import { cssModalBody, cssModalButtons, cssModalTitle, modal } from "app/client/
 import { ActiveDocAPI } from "app/common/ActiveDocAPI";
 import { CommEncryptedDocAction, CommEncryptedDocKeys } from "app/common/CommTypes";
 import { OpenLocalDocResult } from "app/common/DocListAPI";
-import { base64ToBytes, bytesToBase64, IKeyVault } from "app/common/encryption/EncryptionCrypto";
+import { base64ToBytes, bytesToBase64, IKeyVault, KeyRecipient } from "app/common/encryption/EncryptionCrypto";
 import {
-  Base64, DOC_SCOPE, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedDocOpenResult, EncryptedPushResult,
-  EncryptedSnapshotRecord, EncryptionKeysResult, EncryptionMember, makeKeyId, NewKeyRequest, PayloadSource,
+  Base64, DOC_SCOPE, DocKeyRecord, ENCRYPTED_PART_BYTES, EncryptedActionRecord, EncryptedDocOpenResult,
+  EncryptedPushResult, EncryptedSnapshotRecord, EncryptionKeysResult, EncryptionMember, makeColumnScope, makeKeyId,
+  NewKeyRequest, PayloadSource, tableTarget,
 } from "app/common/encryption/EncryptionTypes";
 import { Keyring } from "app/common/encryption/Keyring";
 import {
@@ -86,6 +90,15 @@ export class CommRelay implements IEncryptionRelay {
   }
 
   /** Gets a payload of the given size by parts. */
+  public releaseScope(scope: string, baseActionNum: number, record?: Base64): Promise<EncryptedPushResult> {
+    return this._call("releaseEncryptionScope", scope, baseActionNum, ...(record ? [record] : []));
+  }
+
+  public shareKeys(wraps: DocKeyRecord[]): Promise<void> { return this._call("shareEncryptionKeys", wraps); }
+  public revokeKeys(userIds: number[], scope?: string): Promise<void> {
+    return this._call("revokeEncryptionKeys", userIds, scope);
+  }
+
   public async receive(size: number, fetchPart: (offset: number, length: number) => Promise<Base64>) {
     const result = new Uint8Array(size);
     for (let offset = 0; offset < size; offset += ENCRYPTED_PART_BYTES) {
@@ -184,7 +197,7 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   public readonly docFD = _nextDocFD--;
   // How long each step of opening the document took (see OpenTimings).
   public openTimings: OpenStepTiming[] = [];
-  // Emitted when keys or members change.
+  // Emitted when keys or members change, or which columns are private.
   public readonly keysChanged = this.autoDispose(new Emitter());
 
   private _localDoc: LocalActiveDoc;
@@ -192,6 +205,8 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   private _paused = true;
   private _heldActions: EncryptedActionRecord[] = [];
   private _timer?: ReturnType<typeof setInterval>;
+  // Which columns are private, as last told to the rest of the client (see _emitDocUserAction()).
+  private _lastPrivacy = "";
 
   private constructor(
     private _comm: Comm,
@@ -216,6 +231,25 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
   public get isOwner() { return this._openResult.access === "owners"; }
   public get userId() { return this._openResult.user.id; }
   public get keyring() { return this._keyring; }
+  public get privacy() { return this._localDoc.privacy; }
+
+  public columnScopes(tableId: string, colId: string): string[] {
+    return this.privacy.scopesOf(tableId, colId);
+  }
+
+  public columnOwnScope(colRef: number): string | null {
+    const column = this._localDoc.docData.getMetaTable("_grist_Tables_column").getRecord(colRef);
+    return this._keyring.currentScopeOf(colRef) ??
+      (column?.summarySourceCol ? this._keyring.currentScopeOf(column.summarySourceCol) : null);
+  }
+
+  public canReadScope(scope: string): boolean {
+    return this._keyring.canUseScope(scope);
+  }
+
+  public whyCantEditValues(tableId: string, colId: string) {
+    return this.privacy.whyCantEditValues(tableId, colId, scope => this._keyring.canUseScope(scope));
+  }
 
   /** Starts delivering changes from others, once the client is ready to receive them. */
   public resume() {
@@ -266,6 +300,149 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     }
   }
 
+  /** Members of the document, with the keys they hold. */
+  public listMembers(): Promise<EncryptionMember[]> {
+    return this._relay.listMembers();
+  }
+
+  /**
+   * Gives the keys of a scope (all of them, so that older content stays readable) to members
+   * who set up their own encryption keys. Only owners can. Returns who got them, and who couldn't.
+   */
+  public async shareScope(scope: string, members: EncryptionMember[]): Promise<KeyGrantResult> {
+    const { ready, notReady } = await this._splitByReadiness(members);
+    const recipients = ready.map(m => ({ vaultUserId: vaultIdOf(m)!, email: m.email, name: m.name, member: m }));
+    if (recipients.length === 0) { return { granted: [], notReady }; }
+    const wraps: DocKeyRecord[] = [];
+    const granted = new Set<EncryptionMember>();
+    for (const key of this._keyring.getKeys().filter(k => k.scope === scope && this._keyring.holds(k.keyId))) {
+      const keyWraps = await this._keyring.vault.shareDocumentKey(await this._keyring.getWrap(key.keyId), recipients);
+      for (const r of recipients) {
+        const wrap = keyWraps.get(r.vaultUserId);
+        if (!wrap) { continue; }
+        wraps.push({ keyId: key.keyId, userId: r.member.userId, wrappedKey: bytesToBase64(wrap.wrappedKey),
+          keyVersion: wrap.keyVersion });
+        granted.add(r.member);
+      }
+    }
+    if (wraps.length > 0) {
+      await this._relay.shareKeys(wraps);
+      await this._localDoc.refreshKeys();
+      this.keysChanged.emit();
+    }
+    return { granted: [...granted], notReady: [...notReady, ...ready.filter(m => !granted.has(m))] };
+  }
+
+  /**
+   * Makes a column private: only the given members (and owners, including the current user) will
+   * be able to read it, and formulas using it. Its current values are re-encrypted, and the server drops what it
+   * had of them in readable form (older changes and snapshots).
+   */
+  public async makeColumnPrivate(colRef: number, userIds: number[]): Promise<KeyGrantResult> {
+    return this._makePrivate(colRef, userIds);
+  }
+
+  /** Makes a private column readable by all members again. */
+  public async makeColumnPublic(colRef: number): Promise<void> {
+    return this._makePublic(this._keyring.currentScopeOf(colRef));
+  }
+
+  /**
+   * Makes a whole table private, like a column (see makeColumnPrivate()): all its columns,
+   * including those added later. Its structure (name, columns, number of rows) stays visible.
+   */
+  public async makeTablePrivate(tableRef: number, userIds: number[]): Promise<KeyGrantResult> {
+    return this._makePrivate(tableTarget(tableRef), userIds);
+  }
+
+  /** Makes a private table readable by all members again. */
+  public async makeTablePublic(tableRef: number): Promise<void> {
+    return this._makePublic(this._keyring.currentScopeOfTable(tableRef));
+  }
+
+  /** The scope of a private table (null if it isn't). */
+  public tableScope(tableRef: number): string | null {
+    return this._keyring.currentScopeOfTable(tableRef);
+  }
+
+  /**
+   * Changes who can read the private columns of a scope: newcomers get its keys, and those
+   * removed lose them (the scope's key then gets replaced on the next edit).
+   */
+  public async setScopeAudience(scope: string, userIds: number[]): Promise<KeyGrantResult> {
+    const members = await this.listMembers();
+    const holders = members.filter(m => m.keyIds.some(keyId => this._keyring.getKey(keyId)?.scope === scope));
+    // (Owners always have access.)
+    const toAdd = members.filter(m => (userIds.includes(m.userId) || m.access === "owners") && !holders.includes(m));
+    const toRemove = holders.filter(m => !userIds.includes(m.userId) && m.userId !== this.userId &&
+      m.access !== "owners");
+    const result: KeyGrantResult = toAdd.length > 0 ? await this.shareScope(scope, toAdd) :
+      { granted: [], notReady: [] };
+    if (toRemove.length > 0) {
+      await this._relay.revokeKeys(toRemove.map(m => m.userId), scope);
+      // Members removed from a private table lose its columns restricted further too (otherwise
+      // they'd get them back if given access to the table again).
+      for (const inner of this._innerScopes(scope)) {
+        const innerHolders = toRemove.filter(m =>
+          m.keyIds.some(keyId => this._keyring.getKey(keyId)?.scope === inner));
+        if (innerHolders.length > 0) { await this._relay.revokeKeys(innerHolders.map(m => m.userId), inner); }
+      }
+      await this._localDoc.refreshKeys();
+      await this._localDoc.rotateKeys();
+    }
+    this.keysChanged.emit();
+    return result;
+  }
+
+  /** Who holds the keys of a scope. */
+  public async getScopeAudience(scope: string): Promise<EncryptionMember[]> {
+    const current = this._keyring.currentKey(scope);
+    return (await this.listMembers()).filter(m => current && m.keyIds.includes(current.keyId));
+  }
+
+  // Makes a column or table private (see tableTarget()) to the given members, and owners
+  // (including the user) who hold the document's key.
+  private async _makePrivate(target: number, userIds: number[]): Promise<KeyGrantResult> {
+    const members = await this.listMembers();
+    const docKeyId = this._keyring.currentKeyId(DOC_SCOPE);
+    const chosen = members.filter(m => m.userId === this.userId || userIds.includes(m.userId) ||
+      (m.access === "owners" && m.keyIds.includes(docKeyId)));
+    const { ready, notReady } = await this._splitByReadiness(chosen);
+    if (!ready.some(m => m.userId === this.userId)) {
+      throw new Error(t("Your account is not known to the encryption service"));
+    }
+    const recipients: (KeyRecipient & { userId: number })[] = ready.map(m =>
+      ({ userId: m.userId, vaultUserId: vaultIdOf(m)!, email: m.email, name: m.name }));
+    // Values shared so far were readable by all members: keep only the private version (saved
+    // along with the key change).
+    await this._localDoc.createScopeKey(makeColumnScope(), recipients, target, { compact: true });
+    this.keysChanged.emit();
+    return { granted: ready.filter(m => m.userId !== this.userId), notReady };
+  }
+
+  // The scopes of columns made private within the private table of the given scope, if it's one.
+  private _innerScopes(scope: string): string[] {
+    const tableRef = this._keyring.boundTableRefs().find(ref => this._keyring.currentScopeOfTable(ref) === scope);
+    if (!tableRef) { return []; }
+    const columns = this._localDoc.docData.getMetaTable("_grist_Tables_column").filterRecords({ parentId: tableRef });
+    return [...new Set(columns.map(c => this._keyring.currentScopeOf(c.id)).filter((s): s is string => Boolean(s)))];
+  }
+
+  private async _makePublic(scope: string | null): Promise<void> {
+    if (!scope) { return; }
+    await this._localDoc.releaseScope(scope);
+    this.keysChanged.emit();
+  }
+
+  // Members who set up their keys with the encryption service (who can be given keys), and others.
+  private async _splitByReadiness(members: EncryptionMember[]) {
+    const known = members.filter(m => vaultIdOf(m));
+    const registered = known.length === 0 ? new Set<string>() :
+      await this._keyring.vault.getRegisteredUsers(known.map(m => vaultIdOf(m)!));
+    const ready = known.filter(m => registered.has(vaultIdOf(m)!));
+    return { ready, notReady: members.filter(m => !ready.includes(m)) };
+  }
+
   private async _open(openResult: EncryptedDocOpenResult, onOpenStep: (step: string) => void) {
     const user = openResult.user;
     this._localDoc = await LocalActiveDoc.open({
@@ -282,6 +459,11 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
         locale: pickDocLocale(navigator.languages?.length ? navigator.languages : [navigator.language]),
       } : undefined,
       onInvalidChange: change => this._onInvalidChange(change),
+      onAccessGained: () => reportMessage(t("You were given access to more of this document."), {
+        key: "encryption-access-gained",
+        level: "info",
+        actions: [{ label: t("Reload to see it"), action: () => window.location.reload() }],
+      }),
       onOpenStep,
       onRotationFailed: (e) => {
         console.warn("[encryption] Could not replace keys", e);
@@ -339,10 +521,14 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
     });
   }
 
-  // Changes from others that every browser skips (see LocalActiveDoc): let the user know.
+  // Changes from others that every browser skips or partly locks (see LocalActiveDoc): let the
+  // user know.
   private _onInvalidChange(change: InvalidChange) {
     console.warn("[encryption] Invalid change", change);
-    reportMessage(t("A change by another member couldn't be applied, and was ignored."), { level: "warning" });
+    reportMessage(change.skipped ?
+      t("A change by another member couldn't be applied, and was ignored.") :
+      t("A change by another member contained invalid private values, which are shown as locked."),
+    { level: "warning" });
   }
 
   private _emitDocUserAction(action: LocalDocUserAction) {
@@ -356,6 +542,12 @@ export class EncryptedDocSession extends Disposable implements IDocEncryption {
         docUsage: null,
       },
     });
+    // Settings showing private columns need updating if which columns are private changed.
+    const privacy = JSON.stringify(this.privacy.scopeEntries());
+    if (privacy !== this._lastPrivacy) {
+      this._lastPrivacy = privacy;
+      this.keysChanged.emit();
+    }
   }
 }
 

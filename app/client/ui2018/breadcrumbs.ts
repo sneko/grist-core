@@ -178,6 +178,7 @@ export function docBreadcrumbs(
     isProposable?: Observable<boolean>,
     isReadonly?: Observable<boolean>,
     isEncrypted?: boolean,
+    afterPageName?: DomContents,
   },
 ): Element {
   const shouldShowWorkspace = !(options.isTemplate && options.isAnonymous);
@@ -278,5 +279,15 @@ not affect the original document.`) }), testId("fiddle-tag"));
         dom.cls(cssHideForNarrowScreen.className),
       ],
     }),
+    options.afterPageName ? cssAfterPageName(options.afterPageName) : null,
   );
 }
+
+// (Centered on the page's name: "middle" alone puts small icons a pixel below its center.)
+const cssAfterPageName = styled("span", `
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+  position: relative;
+  top: -1px;
+`);

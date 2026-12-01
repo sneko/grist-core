@@ -10,6 +10,7 @@ import { gunzip, gzip } from "app/common/encryption/EncryptionCrypto";
 import { KeyChangeRecord, KeyHistory } from "app/common/encryption/EncryptionTypes";
 import * as marshal from "app/common/marshal";
 
+import type { SealedBlob } from "app/common/encryption/ColumnPrivacy";
 import type { Keyring } from "app/common/encryption/Keyring";
 
 /** One change to the document, as computed by the browser that made it. */
@@ -26,11 +27,16 @@ export interface DocChangeBundle {
   internal?: boolean;
 }
 
-/** The whole document, as of a given action. */
+/**
+ * The whole document, as of a given action. Values of private columns are sealed (see
+ * ColumnPrivacy.ts), so the tables are only TableDataActions once unsealed.
+ */
 export interface DocSnapshotPayload {
   v: 1;
   actionNum: number;
   tables: { [tableId: string]: TableDataAction };
+  // Sealed values referred to by columns the snapshot's author couldn't read (CarriedValues).
+  blobs?: SealedBlob[];
   // What members recorded of keys and private columns as of actionNum (see KeyHistory).
   keyHistory?: KeyHistory;
 }

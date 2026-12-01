@@ -3,12 +3,39 @@
  * EncryptedDocSession, and exposed as DocComm.encryption). Kept apart so that UI code can use it
  * without loading the encryption code, which only encrypted documents load.
  */
+import { EncryptionMember } from "app/common/encryption/EncryptionTypes";
+
 import { Emitter } from "grainjs";
+
+/**
+ * Who got access to a key, and who couldn't yet: members who haven't enabled encryption (set up
+ * their keys with the key provider) can't be given any.
+ */
+export interface KeyGrantResult {
+  granted: EncryptionMember[];
+  notReady: EncryptionMember[];
+}
 
 export interface IDocEncryption {
   readonly isOwner: boolean;
   readonly canEdit: boolean;
   readonly userId: number | null;
-  // Emitted when keys or members change.
+  // Emitted when keys or members change, or which columns are private.
   readonly keysChanged: Emitter;
+  /** The scopes whose keys are needed to read a column (empty if anyone can). */
+  columnScopes(tableId: string, colId: string): string[];
+  /** The scope of a private column (not counting formulas reading other private columns). */
+  columnOwnScope(colRef: number): string | null;
+  /** Whether the user holds the current key of a scope. */
+  canReadScope(scope: string): boolean;
+  /** Why the user can't change values of a data column (see ColumnPrivacy.whyCantEditValues()). */
+  whyCantEditValues(tableId: string, colId: string): "noAccess" | "usedByFrozen" | null;
+  listMembers(): Promise<EncryptionMember[]>;
+  makeColumnPrivate(colRef: number, userIds: number[]): Promise<KeyGrantResult>;
+  makeColumnPublic(colRef: number): Promise<void>;
+  makeTablePrivate(tableRef: number, userIds: number[]): Promise<KeyGrantResult>;
+  makeTablePublic(tableRef: number): Promise<void>;
+  tableScope(tableRef: number): string | null;
+  getScopeAudience(scope: string): Promise<EncryptionMember[]>;
+  setScopeAudience(scope: string, userIds: number[]): Promise<KeyGrantResult>;
 }

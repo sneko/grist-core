@@ -21,6 +21,7 @@ import { RecordCardPopup } from "app/client/components/RecordCardPopup";
 import { RegionFocusSwitcher } from "app/client/components/RegionFocusSwitcher";
 import { ActionGroupWithCursorPos, UndoStack } from "app/client/components/UndoStack";
 import { ViewLayout } from "app/client/components/ViewLayout";
+import { buildEncryptedAccessRules } from "app/client/encryption/EncryptedAccessRules";
 import { guardDocApi } from "app/client/encryption/serverDataGuard";
 import { get as getBrowserGlobals } from "app/client/lib/browserGlobals";
 import { copyToClipboard } from "app/client/lib/clipboardUtils";
@@ -864,7 +865,8 @@ export class GristDocImpl extends DisposableWithEvents implements GristDoc {
       dom.domComputed(this._activeContent, (content) => {
         return  (
           content === "code" ? dom.create(CodeEditorPanel, this) :
-            content === "acl" ? dom.create(AccessRules, this) :
+            content === "acl" ? (this.docComm.encryption ? dom.create(buildEncryptedAccessRules, this) :
+              dom.create(AccessRules, this)) :
               content === "data" ? dom.create(RawDataPage, this) :
                 content === "suggestions" ? dom.create(ProposedChangesPage, this) :
                   content === "settings" ? dom.create(DocSettingsPage, this) :

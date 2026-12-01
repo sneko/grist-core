@@ -17,14 +17,23 @@
  *    snapshots), the document needs reopening, which loads the latest snapshot.
  *
  * Keys (see EncryptionTypes.ts): changes and snapshots are encrypted with the current document
- * key. When a key is flagged for replacement (someone who held it lost access), the next edit
- * first creates its replacement; the key change is recorded in the history, so all browsers
- * switch keys at the same point.
+ * key, and values of private columns, within them, with the keys of their scopes (see
+ * ColumnPrivacy.ts). When a key is flagged for replacement (someone who held it lost access),
+ * the next edit first creates its replacement; the key change is recorded in the history, so all
+ * browsers switch keys at the same point. Columns becoming private or public are recorded the same
+ * way.
  *
  * The server can't check changes (it can't read them), and any member holding the document key
- * can make one. So each browser checks the changes it receives: those it can't decrypt or apply
- * are skipped. Every browser comes to the same conclusion (it depends only on the history and on
- * what the server says about keys), so they all skip the same changes, and keep the same document.
+ * can make one. So each browser checks the changes it receives: those it can't decrypt or apply,
+ * or that don't respect private columns, are skipped. Every browser comes to the same conclusion
+ * (it depends only on the history and on what the server says about keys and private columns),
+ * so they all skip the same changes, and keep the same document. (Checks only members holding a
+ * column's key can make lock the values concerned instead, see ColumnPrivacy.ts.)
+ *
+ * When a column is made public again, members holding its key share its values, in clear, with
+ * everyone (see _revealIfNeeded()). Until that's done, which any of them can do (it's retried
+ * whenever the document is opened or its keys change), snapshots aren't saved, as members
+ * without the key would otherwise save the values they had locked as the column's values.
  *
  * The rest of the client sees nothing of this: it gets the same doc actions and action groups it
  * would get from the server for a regular document. This class has no browser dependencies, so
@@ -37,8 +46,13 @@ import { createEmptyActionSummary } from "app/common/ActionSummary";
 import {
   ApplyUAOptions, ApplyUAResult, QueryResult, ServerQuery, TableFetchResult,
 } from "app/common/ActiveDocAPI";
-import { DocAction, TableDataAction, UserAction } from "app/common/DocActions";
+import { CellValue, DocAction, getTableId, isSchemaAction, TableDataAction, UserAction } from "app/common/DocActions";
 import { DocData } from "app/common/DocData";
+import {
+  BlobTable, ChangePrivacy, checkMetaAccess, checkSealing, ColumnPrivacy, EncryptionAccessError, hasPrivateMetaFields,
+  isLockedCell, LOCKED_CELL, metaCellScopes, MetaContext, MetaLookup, MetaRows, sealActions, sealTables, unsealActions,
+  unsealTables,
+} from "app/common/encryption/ColumnPrivacy";
 import {
   decryptBundle, decryptKeyRecord, decryptSnapshot, DocChangeBundle, DocSnapshotPayload,
   encryptBundle, encryptKeyRecord, encryptSnapshot,
@@ -51,6 +65,8 @@ import {
 } from "app/common/encryption/EncryptionTypes";
 import { Keyring, MissingKeyError, TamperedKeysError } from "app/common/encryption/Keyring";
 import { IDataEngine } from "app/common/encryption/PyodideEngine";
+import { CannotCarryError, SealedCells } from "app/common/encryption/SealedCells";
+import { getDefaultForType } from "app/common/gristTypes";
 
 import { Mutex } from "async-mutex";
 import flatten from "lodash/flatten";
@@ -68,6 +84,8 @@ export interface IEncryptionRelay {
   listMembers(): Promise<EncryptionMember[]>;
   // With `snapshot`, it's saved along with the key change (see NewKeyRequest).
   createKey(request: NewKeyRequest, snapshot?: { payload: Uint8Array, compact: boolean }): Promise<EncryptedPushResult>;
+  // With `record`, the encrypted KeyChangeRecord of the change (see KeyHistory).
+  releaseScope(scope: string, baseActionNum: number, record?: Base64): Promise<EncryptedPushResult>;
 }
 
 /** What GristDoc expects to receive for each change (see CommDocUserAction). */
@@ -96,9 +114,12 @@ export interface LocalActiveDocOptions {
   maxHistory?: number;
   // Used when this browser creates the document.
   newDocSettings?: { timezone: string, locale: string };
-  // Called for changes from others that can't be applied (see the comment at the top): they're
-  // skipped.
+  // Called for changes from others that don't respect private columns, or can't be applied (see
+  // the comment at the top): skipped, or with some private values locked.
   onInvalidChange?: (change: InvalidChange) => void;
+  // When the member got access to values they have locked (they're only read when opening the
+  // document again, see _lockUnreadable()).
+  onAccessGained?: () => void;
   // Called when keys flagged for replacement couldn't be replaced before an edit: the edit still
   // goes through with the current keys, and replacing them is tried again on the next one.
   onRotationFailed?: (error: Error) => void;
@@ -122,12 +143,14 @@ interface BuiltSnapshot {
   actionNum: number;
   keyId: string;
   payload: Uint8Array;
+  sealed: { [tableId: string]: any };
+  blobs: BlobTable;
 }
 
 interface HistoryEntry {
   actionNum: number;
   actionHash: string;
-  bundle: DocChangeBundle;
+  bundle: DocChangeBundle;    // With unsealed values.
   fromSelf: boolean;
 }
 
@@ -141,6 +164,11 @@ interface EngineResult {
 
 const MAX_PUSH_ATTEMPTS = 20;
 const TOO_FAST_ERROR = "Could not save change: the document is changing too fast, please retry";
+
+// How many cells to share at once when revealing the values of columns made public (and how
+// many times at most, in one go).
+const REVEAL_BATCH_CELLS = 5000;
+const MAX_REVEAL_BATCHES = 1000;
 
 // Formulas depending on the current time are updated hourly, by one member for all.
 const CURRENT_TIME_UPDATE_MS = 60 * 60 * 1000;
@@ -184,11 +212,20 @@ export class LocalActiveDoc {
   private _closedBy?: Error;
   // While loading, nobody is listening for changes yet: they are reflected in what gets fetched.
   private _loading = true;
+  private _privacy = new ColumnPrivacy([]);
+  // Columns the member can't read, as of the last _lockUnreadable().
+  private _unreadableColumns = new Set<string>();
+  private _frozen: [string, string][] = [];
+  private _scopeEntries: [string, string, string[]][] = [];
+  private _sealedCells = new SealedCells();
   private _memberLabels = new Map<number, string>();
   // The document key the latest snapshot is encrypted with.
   private _snapshotKeyId: string | null = null;
   // When formulas depending on the current time were last updated (by anyone), as known here.
   private _lastTimeUpdateMs = 0;
+  private _revealScheduled = false;
+  private _reservedTableRefs: number[] = [];
+  private _reservedColRefs: number[] = [];
   private _nextQuerySubId = 1;
 
   private constructor(private _options: LocalActiveDocOptions) {
@@ -209,6 +246,12 @@ export class LocalActiveDoc {
   public get canEdit() { return this._options.canEdit; }
 
   public get keyring() { return this._keyring; }
+
+  /** Whether the member can read all of the document's content. */
+  public get canReadAll() { return this._keyring.canReadAll(this._head); }
+
+  /** Which columns are private (and which formulas depend on them). */
+  public get privacy() { return this._privacy; }
 
   /** The metadata tables, as returned to the client when opening a document. */
   public async fetchMetaTables(): Promise<{ [tableId: string]: TableDataAction }> {
@@ -339,9 +382,54 @@ export class LocalActiveDoc {
     });
   }
 
+  /**
+   * Creates the key of a new scope (e.g. for new private columns), for the given members. The
+   * key change is recorded in the history, ordered like any change.
+   */
+  public async createScopeKey(scope: string, recipients: (KeyRecipient & { userId: number })[],
+    colRef?: number, options: { compact?: boolean } = {}): Promise<string> {
+    this._assertCanEdit();
+    return this._exclusive(async () => {
+      const keyId = (await this._createKey(scope, recipients, colRef, undefined, options))!;
+      // If the snapshot couldn't go along (see _createKey()), drop the history now.
+      if (options.compact && this._snapshotNum !== this._head) { await this._saveSnapshot({ compact: true }); }
+      return keyId;
+    });
+  }
+
+  /**
+   * Makes a private column public again (its scope no longer protects it). Members who couldn't
+   * read it get its values (and those of formulas that were private because of it) in a change
+   * that follows.
+   */
+  public async releaseScope(scope: string): Promise<void> {
+    this._assertCanEdit();
+    return this._exclusive(async () => {
+      await this._retryOnConflict(async () => {
+        const record: KeyChangeRecord = {
+          v: 1, actionNum: this._head + 1, scope, keyId: this._keyring.currentKeyId(scope), release: true,
+        };
+        const payload = await encryptKeyRecord(this._keyring, this._keyring.currentKeyId(DOC_SCOPE), record);
+        const result = await this._relay.releaseScope(scope, this._head, bytesToBase64(payload));
+        if (!result.accepted) { return CONFLICT; }
+        this._head = result.actionNum;
+        await this._keyring.refresh();
+        this._keyring.recordKeyChange(record);
+        await this._updatePrivacy();
+      });
+      // If this doesn't get done now, it gets done later (see _revealIfNeeded()).
+      await this._revealIfNeeded().catch(e => this._log("Could not share the values made public yet", e));
+    });
+  }
+
   /** Gets the latest state of keys (e.g. when the server says they changed). */
   public async refreshKeys(): Promise<void> {
-    return this._exclusive(() => this._keyring.refresh());
+    return this._exclusive(async () => {
+      await this._keyring.refresh();
+      await this._updatePrivacy();
+      await this._lockUnreadable();
+      await this._revealIfNeeded().catch(e => this._log("Could not share the values made public yet", e));
+    });
   }
 
   /** Replaces keys flagged for replacement now, rather than on the next edit. */
@@ -363,8 +451,8 @@ export class LocalActiveDoc {
       if (snapshot.actionNum !== record.actionNum) { throw new Error("Encrypted snapshot doesn't match the document"); }
       this._head = this._snapshotNum = snapshot.actionNum;
       this._snapshotKeyId = record.keyId;
-      // What members recorded of keys (documents from before such records start one from what
-      // the server says now).
+      // What members recorded of keys and private columns (documents from before such records
+      // start one from what the server says now).
       if (snapshot.keyHistory) {
         this._keyring.setHistory(snapshot.keyHistory);
       } else {
@@ -377,6 +465,7 @@ export class LocalActiveDoc {
     } else if (this._options.newDocSettings) {
       await this._keyring.initHistory();
       await this._createNewDoc(this._options.newDocSettings);
+      await this._updatePrivacy();
       await this._saveSnapshot();
     } else {
       throw new Error("Encrypted document is not initialized yet");
@@ -394,9 +483,18 @@ export class LocalActiveDoc {
     const headBefore = this._head;
     await this._catchUp(openResult.actions);
     this._options.onOpenStep?.(`apply changes since snapshot (${this._head - headBefore})`);
+    // What the member can't read as they open it (see _lockUnreadable()).
+    const canUseScope = (scope: string) => this._keyring.canUseScope(scope);
+    this._unreadableColumns = new Set(this._privacy.scopeEntries()
+      .filter(([, , scopes]) => !scopes.every(canUseScope))
+      .map(([tableId, colId]) => JSON.stringify([tableId, colId])));
 
     this._loading = false;
-    if (this.canEdit && this._isSnapshotDue()) { await this._saveSnapshot(); }
+    if (this.canEdit) {
+      // Values of columns made public may not have been shared yet.
+      await this._revealIfNeeded().catch(e => this._log("Could not share the values made public yet", e));
+      if (this._isSnapshotDue()) { await this._saveSnapshot(); }
+    }
   }
 
   private async _createNewDoc(settings: { timezone: string, locale: string }) {
@@ -413,7 +511,12 @@ export class LocalActiveDoc {
   }
 
   private async _loadSnapshot(snapshot: DocSnapshotPayload) {
-    let tables = snapshot.tables;
+    // Which columns are private as of the snapshot (metadata tables are never sealed).
+    const privacy = ColumnPrivacy.fromMetaTables(snapshot.tables._grist_Tables, snapshot.tables._grist_Tables_column,
+      this._keyring.bindingsAt(snapshot.actionNum));
+    this._sealedCells.loadSnapshot(snapshot.tables, snapshot.blobs || []);
+    let tables = await unsealTables(snapshot.tables, snapshot.blobs || [], this._keyring, privacy,
+      snapshot.actionNum, message => this._log("Snapshot content not respecting private columns", message));
     const docVersion = tables._grist_DocInfo?.[3].schemaVersion?.[0];
     const engineVersion = await this._engine.call("get_version");
     if (typeof docVersion !== "number") { throw new Error("Encrypted snapshot has no schema version"); }
@@ -428,6 +531,8 @@ export class LocalActiveDoc {
     for (const tableId of others) {
       await this._engine.call("load_table_repr", tables[tableId] || ["TableData", tableId, [], {}]);
     }
+    // Before computing anything, keep the engine from evaluating what it can't.
+    await this._updatePrivacy();
   }
 
   /** Brings a snapshot made by an older version of Grist up to the current schema. */
@@ -442,6 +547,51 @@ export class LocalActiveDoc {
       result[tableId] = tableData.getTableDataAction();
     }
     return result;
+  }
+
+  /** Recomputes which columns are private from the engine's metadata, and what not to compute. */
+  private async _computePrivacy(): Promise<ColumnPrivacy> {
+    return ColumnPrivacy.fromMetaTables(
+      await this._engine.call("fetch_table", "_grist_Tables"),
+      await this._engine.call("fetch_table", "_grist_Tables_column"),
+      this._keyring.bindingsAt(this._head));
+  }
+
+  private async _updatePrivacy(privacy?: ColumnPrivacy) {
+    this._privacy = privacy || await this._computePrivacy();
+    const frozen = this._privacy.frozenColumns(scope => this._keyring.canUseScope(scope));
+    if (!isEqual(frozen, this._frozen)) {
+      await this._engine.call("set_frozen_columns", frozen);
+      this._frozen = frozen;
+    }
+    // The engine keeps formulas from reading private columns they don't mention.
+    const entries = this._privacy.scopeEntries();
+    if (!isEqual(entries, this._scopeEntries)) {
+      await this._engine.call("set_column_scopes", entries);
+      this._scopeEntries = entries;
+    }
+    // Columns are made private by their row id: new columns mustn't get one of a removed private
+    // column (see set_reserved_row_ids in direct_sandbox.py).
+    const reserved = this._keyring.boundColRefs();
+    if (!isEqual(reserved, this._reservedColRefs)) {
+      await this._engine.call("set_reserved_row_ids", "_grist_Tables_column", reserved);
+      this._reservedColRefs = reserved;
+    }
+    // Likewise for private tables.
+    const reservedTables = this._keyring.boundTableRefs();
+    if (!isEqual(reservedTables, this._reservedTableRefs)) {
+      await this._engine.call("set_reserved_row_ids", "_grist_Tables", reservedTables);
+      this._reservedTableRefs = reservedTables;
+    }
+  }
+
+  /**
+   * What deciding which metadata cells are private needs (see ColumnPrivacy.metaCellScopes()),
+   * as of the latest change applied (the client's docData is updated after each change).
+   */
+  private _metaContext(lookup?: MetaLookup): MetaContext {
+    const fromDocData: MetaLookup = (tableId, rowId, colId) => this.docData?.getTable(tableId)?.getValue(rowId, colId);
+    return { rows: new MetaRows(lookup || fromDocData) };
   }
 
   /**
@@ -495,6 +645,18 @@ export class LocalActiveDoc {
       // Nothing changed, so there's nothing to share.
       return { actionNum: 0, actionHash: null, retValues: result.retValues, isModification: false };
     }
+    // The change may change which columns are private (e.g. new formulas using them): seal
+    // values according to both the state before and after it.
+    const privacy = stored.some(touchesColumns) ? await this._computePrivacy() : this._privacy;
+    const changePrivacy = new ChangePrivacy(this._privacy, privacy);
+    const canUseScope = (scope: string) => this._keyring.canUseScope(scope);
+    try {
+      this._privacy.checkChange(stored, canUseScope);
+      checkMetaAccess([...stored, ...[...undo].reverse()], changePrivacy, this._metaContext(), canUseScope);
+    } catch (e) {
+      await this._revert(undo);
+      throw e;
+    }
     const bundle: DocChangeBundle = {
       v: 1,
       userActions: actions,
@@ -513,8 +675,10 @@ export class LocalActiveDoc {
     };
     let pushResult: EncryptedPushResult;
     let payload: Uint8Array;
+    let shared: DocChangeBundle;
     try {
-      payload = await encryptBundle(this._keyring, this._keyring.currentKeyId(DOC_SCOPE), bundle);
+      shared = await this._sealChange(bundle, changePrivacy, this._head + 1);
+      payload = await encryptBundle(this._keyring, this._keyring.currentKeyId(DOC_SCOPE), shared);
       pushResult = await this._relay.pushAction(this._head, this._keyring.currentKeyId(DOC_SCOPE),
         bytesToBase64(payload));
     } catch (e) {
@@ -535,12 +699,37 @@ export class LocalActiveDoc {
     const actionHash = await sha256Hex(payload);
     this._head = actionNum;
     this._rowCount = result.rowCount.total;
+    this._sealedCells.applyActions(shared.stored);
+    if (privacy !== this._privacy) { await this._updatePrivacy(privacy); }
     if (!flags.internal) { this._lastOwnActionNum = actionNum; }
     this._noteTimeUpdate(bundle);
     this._remember({ actionNum, actionHash, bundle, fromSelf: true });
     this._emit(bundle, stored, undo, result.retValues, { actionNum, actionHash, fromSelf: true });
     this._maybeSnapshotSoon();
     return { actionNum, actionHash, retValues: result.retValues, isModification: stored.length > 0 };
+  }
+
+  /**
+   * Seals the private values of a change (to be numbered actionNum) with their keys. Changes
+   * involving private values only share what can't reveal them in clear: the names of their user
+   * actions (whose arguments may be values), and only numbers as results.
+   */
+  private async _sealChange(bundle: DocChangeBundle, privacy: ChangePrivacy, actionNum: number) {
+    // Undo actions come after the change, so both are sealed with the same (continued) context.
+    // (They're listed in reverse order, as ApplyUndoActions takes them.)
+    const ctx = this._metaContext();
+    const stored = await sealActions(bundle.stored, privacy, this._keyring, actionNum, ctx);
+    const undo = (await sealActions([...bundle.undo].reverse(), privacy, this._keyring, actionNum, ctx)).reverse();
+    const sealedAny = stored.some((a, i) => a !== bundle.stored[i]) || undo.some((a, i) => a !== bundle.undo[i]);
+    if (!sealedAny && !privacy.hasProtectedColumns()) { return bundle; }
+    return {
+      ...bundle,
+      stored,
+      undo,
+      userActions: bundle.userActions.map(a => a.slice(0, 1) as UserAction),
+      retValues: bundle.retValues.map(onlyNumbers),
+      info: { ...bundle.info, desc: undefined },
+    };
   }
 
   /** Undoes a change applied locally (not shared), restoring formula values exactly. */
@@ -593,19 +782,26 @@ export class LocalActiveDoc {
 
   private async _applyRemote(record: EncryptedActionRecord) {
     if (record.kind === "key") {
-      // A new key: get our copy of it, if we have one. Later entries use it.
+      // A new key (or a column becoming private or public): get our copy of the key, if we have
+      // one. Later entries use it.
       await this._keyring.refresh();
       await this._checkKeyEntry(record);
       this._head = record.actionNum;
+      await this._updatePrivacy();
+      await this._lockUnreadable();
+      this._maybeRevealSoon();
       return;
     }
     const payload = base64ToBytes(record.payload);
     let bundle: DocChangeBundle;
+    let stored: DocAction[];
     try {
       if (record.keyId !== this._keyring.keyIdAt(DOC_SCOPE, record.actionNum)) {
         throw new Error("not encrypted with the document key");
       }
       bundle = await decryptBundle(this._keyring, record.keyId, payload);
+      stored = await unsealActions(bundle.stored, this._keyring, record.actionNum,
+        reason => this._reportInvalid(record, reason, false));
     } catch (e) {
       // Not having the key isn't a problem with the change: the member lost access.
       if (e instanceof MissingKeyError) { throw e; }
@@ -613,23 +809,42 @@ export class LocalActiveDoc {
     }
     let result: EngineResult;
     try {
-      result = await this._engine.call("apply_doc_actions_exactly", bundle.stored, this._options.engineUser);
+      result = await this._engine.call("apply_doc_actions_exactly", stored, this._options.engineUser);
     } catch (e) {
       return this._skipChange(record, e);
     }
     const localStored = result.stored.map(env => env[1]);
     const undo = result.undo.map(env => env[1]);
+    // Changes must seal what's private, before or after them (as of this point in the history).
+    const privacy = stored.some(touchesColumns) ? await this._computePrivacy() : this._privacy;
+    try {
+      checkSealing(bundle.stored, new ChangePrivacy(this._privacy, privacy),
+        scope => this._keyring.keyIdAt(scope, record.actionNum), this._metaContext());
+    } catch (e) {
+      await this._revert(undo);
+      return this._skipChange(record, e);
+    }
     const actionHash = await sha256Hex(payload);
     this._head = record.actionNum;
     this._rowCount = result.rowCount.total;
+    this._sealedCells.applyActions(bundle.stored);
+    if (privacy !== this._privacy) { await this._updatePrivacy(privacy); }
     // Keep the author's view of the change for history and redo, but our own undo (for our data).
     // The author is the one the server says made the change.
     const info = { ...bundle.info, user: await this._memberLabel(record.userId) };
-    const localBundle: DocChangeBundle = { ...bundle, info, undo };
+    const localBundle: DocChangeBundle = { ...bundle, info, stored, undo };
     this._noteTimeUpdate(bundle);
     this._remember({ actionNum: record.actionNum, actionHash, bundle: localBundle, fromSelf: false });
     this._emit(localBundle, localStored, undo, bundle.retValues,
       { actionNum: record.actionNum, actionHash, fromSelf: false });
+  }
+
+  // A bundle describing a local change, not shared (see _lockUnreadable()).
+  private _localBundle(actions: UserAction[]): DocChangeBundle {
+    return {
+      v: 1, userActions: actions, stored: [], undo: [], retValues: [],
+      info: { time: Date.now(), user: this._options.userName, inst: "encrypted", otherId: 0, linkId: 0 },
+    };
   }
 
   /**
@@ -670,6 +885,152 @@ export class LocalActiveDoc {
     }
   }
 
+  private _maybeRevealSoon() {
+    if (this._loading || !this.canEdit || this._revealScheduled) { return; }
+    this._revealScheduled = true;
+    setTimeout(() => {
+      this._revealScheduled = false;
+      if (this._closed) { return; }
+      this._exclusive(() => this._revealIfNeeded())
+        .catch(e => this._log("Could not share the values made public yet", e));
+    }, 0);
+  }
+
+  /**
+   * Shares, with everyone, values that were private and no longer are (columns made public, and
+   * formulas that were private because of them), as far as this member can read them: until
+   * then, members who couldn't read them still have them locked. Holds the mutex.
+   */
+  private async _revealIfNeeded() {
+    if (!this.canEdit || !this._keyring.canUseScope(DOC_SCOPE)) { return; }
+    for (let batch = 0; batch < MAX_REVEAL_BATCHES; batch++) {
+      const done = await this._retryOnConflict(async () => {
+        // (Computed again after catching up: what's left to share may have changed.)
+        const stored = await this._nextReveal();
+        if (stored.length === 0) { return true; }
+        const bundle: DocChangeBundle = {
+          v: 1, userActions: [["Calculate"]], stored, undo: [], retValues: [null], internal: true,
+          info: { time: Date.now(), user: this._options.userName, inst: "encrypted", otherId: 0, linkId: 0 },
+        };
+        const keyId = this._keyring.currentKeyId(DOC_SCOPE);
+        const payload = await encryptBundle(this._keyring, keyId, bundle);
+        const result = await this._relay.pushAction(this._head, keyId, bytesToBase64(payload));
+        if (!result.accepted) { return CONFLICT; }
+        this._head = result.actionNum;
+        // (Our own engine has these values already.)
+        this._sealedCells.applyActions(stored);
+        return false;
+      });
+      if (done) { return; }
+    }
+  }
+
+  /**
+   * Shows values the member can't read anymore (e.g. of a column just made private without them)
+   * as locked, in their engine and document, as when they open it again. They received those
+   * values before: this doesn't take them back, but the document shows what they can read now.
+   * (Default values stay, as they're given in clear.)
+   */
+  private async _lockUnreadable() {
+    const canUseScope = (scope: string) => this._keyring.canUseScope(scope);
+    const unreadable = this._privacy.scopeEntries().filter(([, , scopes]) => !scopes.every(canUseScope));
+    // (Only columns that just became unreadable: values received since then come locked.)
+    const added = unreadable.filter(([tableId, colId]) =>
+      !this._unreadableColumns.has(JSON.stringify([tableId, colId])));
+    const previous = this._unreadableColumns;
+    this._unreadableColumns = new Set(unreadable.map(([tableId, colId]) => JSON.stringify([tableId, colId])));
+    // Private columns the member got the keys of: their values come with the document, when
+    // opening it. (Not columns made public: their values get shared, see _revealIfNeeded().)
+    const readablePrivate = new Set(this._privacy.scopeEntries().filter(([, , scopes]) => scopes.every(canUseScope))
+      .map(([tableId, colId]) => JSON.stringify([tableId, colId])));
+    const gained = [...previous].filter(k => readablePrivate.has(k))
+      .map(k => JSON.parse(k) as [string, string]);
+    for (const tableId of new Set(gained.map(([t]) => t))) {
+      const [, , , columns]: TableDataAction = await this._engine.call("fetch_table", tableId);
+      if (gained.some(([t, colId]) => t === tableId && columns[colId]?.some(isLockedCell))) {
+        this._options.onAccessGained?.();
+        break;
+      }
+    }
+    const actions: DocAction[] = [];
+    for (const tableId of new Set(added.map(([t]) => t))) {
+      const [, , rowIds, columns]: TableDataAction = await this._engine.call("fetch_table", tableId);
+      for (const [, colId] of added.filter(([t]) => t === tableId)) {
+        const values = columns[colId];
+        if (!values) { continue; }
+        const defaultValue = getDefaultForType(this._privacy.getColumn(tableId, colId)?.type || "Any");
+        const toLock = rowIds.filter((_, i) => !isLockedCell(values[i]) && !isEqual(values[i], defaultValue));
+        if (toLock.length > 0) {
+          actions.push(["BulkUpdateRecord", tableId, toLock, { [colId]: toLock.map(() => LOCKED_CELL) }]);
+        }
+      }
+    }
+    if (actions.length === 0) { return; }
+    await this._engine.call("apply_doc_actions_exactly", actions, this._options.engineUser);
+    this._emit({ ...this._localBundle([["Calculate"]]), internal: true }, actions, [], [null],
+      { actionNum: 0, actionHash: "", fromSelf: false });
+  }
+
+  /**
+   * The next batch of values to reveal (see _revealIfNeeded()), as doc actions: up to
+   * REVEAL_BATCH_CELLS values, of as many columns as fit (e.g. all of a small table made public),
+   * so that it takes as few changes as possible.
+   */
+  private async _nextReveal(): Promise<DocAction[]> {
+    const ctx = this._metaContext();
+    let tableCache: { tableId: string, data: TableDataAction } | null = null;
+    const getTable = async (tableId: string) => {
+      if (tableCache?.tableId !== tableId) {
+        tableCache = { tableId, data: await this._engine.call("fetch_table", tableId) };
+      }
+      return tableCache.data;
+    };
+    const actions: DocAction[] = [];
+    let cells = 0;
+    for (const [tableId, colId] of this._sealedCells.sealedColumns()) {
+      const isMeta = tableId.startsWith("_grist");
+      if (isMeta ? !hasPrivateMetaFields(tableId) :
+        (!this._privacy.getColumn(tableId, colId) || this._privacy.scopesOf(tableId, colId).length > 0)) {
+        continue;
+      }
+      const rowIds: number[] = [];
+      const values: CellValue[] = [];
+      for (const rowId of this._sealedCells.sealedRows(tableId, colId)) {
+        if (cells + rowIds.length >= REVEAL_BATCH_CELLS) { break; }
+        if (isMeta && metaCellScopes(this._privacy, ctx, tableId, colId, rowId).length > 0) { continue; }
+        let value: CellValue | undefined;
+        if (isMeta) {
+          value = this.docData.getTable(tableId)?.getValue(rowId, colId);
+        } else {
+          const data = await getTable(tableId);
+          const index = data[2].indexOf(rowId);
+          value = index >= 0 ? data[3][colId]?.[index] : undefined;
+        }
+        if (value === undefined || isLockedCell(value)) { continue; }   // Others will share it.
+        rowIds.push(rowId);
+        values.push(value);
+      }
+      if (rowIds.length > 0) {
+        actions.push(["BulkUpdateRecord", tableId, rowIds, { [colId]: values }]);
+        cells += rowIds.length;
+      }
+      if (cells >= REVEAL_BATCH_CELLS) { break; }
+    }
+    return actions;
+  }
+
+  /** Whether some values made public haven't been shared with everyone yet (see _revealIfNeeded()). */
+  private _hasUnrevealedValues(): boolean {
+    const ctx = this._metaContext();
+    return this._sealedCells.sealedColumns().some(([tableId, colId]) => {
+      if (tableId.startsWith("_grist")) {
+        return hasPrivateMetaFields(tableId) && this._sealedCells.sealedRows(tableId, colId)
+          .some(rowId => metaCellScopes(this._privacy, ctx, tableId, colId, rowId).length === 0);
+      }
+      return Boolean(this._privacy.getColumn(tableId, colId)) && this._privacy.scopesOf(tableId, colId).length === 0;
+    });
+  }
+
   /**
    * Skips a change from someone else that can't be applied (see the comment at the top): every
    * browser skips it alike.
@@ -680,7 +1041,8 @@ export class LocalActiveDoc {
   }
 
   private _reportInvalid(record: EncryptedActionRecord, reason: string, skipped: boolean) {
-    this._log(`Skipping change ${record.actionNum} by user ${record.userId}: ${reason}`);
+    this._log(`${skipped ? "Skipping" : "Locking values of"} change ${record.actionNum} ` +
+      `by user ${record.userId}: ${reason}`);
     this._options.onInvalidChange?.({ actionNum: record.actionNum, userId: record.userId, reason, skipped });
   }
 
@@ -705,7 +1067,7 @@ export class LocalActiveDoc {
    * mutex.
    */
   private async _createKey(scope: string, recipients: (KeyRecipient & { userId: number })[],
-    replacing?: string): Promise<string | null> {
+    colRef?: number, replacing?: string, options: { compact?: boolean } = {}): Promise<string | null> {
     const wraps = await this._keyring.vault.createDocumentKey(recipients);
     const keyId = makeKeyId(scope);
     const myVaultId = recipients.find(r => r.userId === this._userId)?.vaultUserId;
@@ -720,6 +1082,7 @@ export class LocalActiveDoc {
         return { userId: r.userId, wrappedKey: bytesToBase64(wrap.wrappedKey), keyVersion: wrap.keyVersion };
       }),
       baseActionNum: this._head,
+      ...(colRef ? { colRef } : {}),
     };
     return this._retryOnConflict(async () => {
       if (replacing && this._keyring.currentKey(scope)?.keyId !== replacing) { return null; }
@@ -728,6 +1091,7 @@ export class LocalActiveDoc {
       const keyRecord: KeyChangeRecord = {
         v: 1, actionNum: this._head + 1, scope, keyId,
         ...(myWrap ? { check: await this._keyring.makeCheck(keyId, myWrap) } : {}),
+        ...(colRef ? { colRef } : {}),
       };
       const docKeyBefore = this._keyring.keyIdAt(DOC_SCOPE, this._head);
       if (docKeyBefore) {
@@ -735,20 +1099,25 @@ export class LocalActiveDoc {
       }
       const historyBefore = this._keyring.history;
       // The document under the new key goes along with it (so that members given only the new key
-      // can open it), if it can be made.
+      // can open it, and so that content made private isn't kept readable), if it can be made.
       let built: BuiltSnapshot | null = null;
       let result: EncryptedPushResult | undefined;
       try {
-        if (myWrap) { built = await this._snapshotWithKey({ keyId, scope, wrap: myWrap }, keyRecord); }
-        result = await this._relay.createKey(request, built ? { payload: built.payload, compact: false } : undefined);
+        if (myWrap) { built = await this._snapshotWithKey({ keyId, scope, colRef, wrap: myWrap }, keyRecord); }
+        result = await this._relay.createKey(request,
+          built ? { payload: built.payload, compact: Boolean(options.compact) } : undefined);
       } finally {
         // Forget the pending key (see _snapshotWithKey()), and learn the outcome.
         if (!result?.accepted) { this._keyring.setHistory(historyBefore); }
         await this._keyring.refresh();
       }
-      if (!result.accepted) { return CONFLICT; }
+      if (!result.accepted) {
+        await this._updatePrivacy();
+        return CONFLICT;
+      }
       this._keyring.recordKeyChange(keyRecord);
       this._head = result.actionNum;
+      await this._updatePrivacy();
       if (built) { this._noteSnapshot(built); }
       return keyId;
     });
@@ -758,17 +1127,20 @@ export class LocalActiveDoc {
    * Builds the snapshot of the document as it will be once a key is created (see _createKey()),
    * with the key added to the keyring as pending. Returns null if it can't be made by this member.
    */
-  private async _snapshotWithKey(key: { keyId: string, scope: string,
+  private async _snapshotWithKey(key: { keyId: string, scope: string, colRef?: number,
     wrap: { wrappedKey: Uint8Array, keyVersion: number } }, record: KeyChangeRecord): Promise<BuiltSnapshot | null> {
     const actionNum = this._head + 1;
     this._keyring.addPendingKey(
       { keyId: key.keyId, scope: key.scope, current: true, rotateOnNextEdit: false, actionNum },
-      key.wrap);
+      key.wrap,
+      key.colRef ? { scope: key.scope, colRef: key.colRef, boundAt: actionNum, releasedAt: null } : undefined);
     // (The snapshot carries the record of keys as it will be.)
     this._keyring.recordKeyChange(record);
-    if (!this._keyring.canUseScope(DOC_SCOPE)) { return null; }
+    if (!this._keyring.canUseScope(DOC_SCOPE) || this._hasUnrevealedValues()) { return null; }
     const tables: { [tableId: string]: TableDataAction } = await this._engine.call("fetch_all_tables");
-    return this._buildSnapshot(actionNum, tables);
+    const privacy = ColumnPrivacy.fromMetaTables(tables._grist_Tables, tables._grist_Tables_column,
+      this._keyring.bindingsAt(actionNum));
+    return this._buildSnapshot(actionNum, privacy, tables, this._sealedCells);
   }
 
   /**
@@ -803,7 +1175,7 @@ export class LocalActiveDoc {
         .filter(r => r.vaultUserId);
       this._log(`Replacing the key of ${scope}, for ${recipients.length} member(s)`);
       try {
-        await this._createKey(scope, recipients, current.keyId);
+        await this._createKey(scope, recipients, undefined, current.keyId);
       } catch (e) {
         // Someone else may have replaced it first.
         await this._keyring.refresh();
@@ -849,37 +1221,86 @@ export class LocalActiveDoc {
     }, 0);
   }
 
-  /** Saves a snapshot of the document as of the latest change. */
+  /**
+   * Saves a snapshot. Private columns the member can't read are given by reference to the sealed
+   * values the member received (see SealedCells.ts); if that's not possible (e.g. a column just
+   * became private), the snapshot is left for others to make. So it is while values made public
+   * haven't been shared yet (see _revealIfNeeded()).
+   */
   private async _saveSnapshot(options: { compact?: boolean } = {}) {
     if (!this._keyring.canUseScope(DOC_SCOPE)) { return; }
     const keyId = this._keyring.currentKeyId(DOC_SCOPE);
     if (this._snapshotNum === this._head && this._head > 0 && !options.compact && this._snapshotKeyId === keyId) {
       return;
     }
+    if (this._hasUnrevealedValues()) {
+      this._log("Leaving the snapshot until values made public are shared");
+      return;
+    }
     const tables: { [tableId: string]: TableDataAction } = await this._engine.call("fetch_all_tables");
-    const built = await this._buildSnapshot(this._head, tables);
+    const built = await this._buildSnapshot(this._head, this._privacy, tables, this._sealedCells);
+    if (!built) { return; }
     await this._relay.saveSnapshot(built.actionNum, built.keyId, built.payload, options);
     this._noteSnapshot(built);
   }
 
-  /** Builds a snapshot of the given tables as of actionNum, encrypted with the current document key. */
-  private async _buildSnapshot(actionNum: number,
-    tables: { [tableId: string]: TableDataAction }): Promise<BuiltSnapshot> {
+  /**
+   * Builds a snapshot of the given tables as of actionNum, encrypted with the current document
+   * key. Private columns the member can't read are given by reference to the sealed values they
+   * received (`sealedCells`): if that's not possible, returns null (others will make it).
+   */
+  private async _buildSnapshot(actionNum: number, privacy: ColumnPrivacy,
+    tables: { [tableId: string]: TableDataAction }, sealedCells: SealedCells | null): Promise<BuiltSnapshot | null> {
     const keyId = this._keyring.currentKeyId(DOC_SCOPE);
+    const blobs = new BlobTable();
+    let sealed: { [tableId: string]: any };
+    try {
+      // Which metadata cells are private is decided by the snapshot's own metadata.
+      const ctx = this._metaContext((tableId, rowId, colId) => {
+        const table = tables[tableId];
+        const index = table ? table[2].indexOf(rowId) : -1;
+        return index >= 0 ? table[3][colId]?.[index] : undefined;
+      });
+      const carrier = sealedCells ?
+        sealedCells.makeCarrier((tableId, colId) => privacy.getColumn(tableId, colId)?.type || "Any") :
+        new SealedCells().makeCarrier(() => "Any");
+      sealed = await sealTables(tables, privacy, this._keyring, actionNum, blobs, ctx, carrier);
+    } catch (e) {
+      if (!(e instanceof CannotCarryError)) { throw e; }
+      if (!sealedCells) { throw new Error("Only members who can read everything can do this"); }
+      this._log("Leaving the snapshot to members who can read all columns:", e.message);
+      return null;
+    }
     const snapshot: DocSnapshotPayload = {
       v: 1,
       actionNum,
-      tables,
+      tables: sealed,
+      ...(blobs.blobs.length > 0 ? { blobs: blobs.blobs } : {}),
       ...(this._keyring.history ? { keyHistory: this._keyring.history } : {}),
     };
-    return { actionNum, keyId, payload: await encryptSnapshot(this._keyring, keyId, snapshot) };
+    return { actionNum, keyId, payload: await encryptSnapshot(this._keyring, keyId, snapshot), sealed, blobs };
   }
 
   // Once a snapshot was saved.
   private _noteSnapshot(built: BuiltSnapshot) {
     this._snapshotNum = built.actionNum;
     this._snapshotKeyId = built.keyId;
+    // That's how the document is shared now (e.g. with values sealed that weren't before).
+    this._sealedCells.loadSnapshot(built.sealed, built.blobs.blobs);
   }
+}
+
+// Whether an action may change which columns are private (or their formulas).
+function touchesColumns(action: DocAction): boolean {
+  const tableId = getTableId(action);
+  return tableId === "_grist_Tables_column" || tableId === "_grist_Tables" || isSchemaAction(action);
+}
+
+// What can be shared of a user action's result, in changes involving private values.
+function onlyNumbers(value: any): any {
+  if (value === null || typeof value === "number" || typeof value === "boolean") { return value; }
+  if (Array.isArray(value) && value.every(v => v === null || typeof v === "number")) { return value; }
+  return null;
 }
 
 function getPrimaryAction(bundle: DocChangeBundle): string {
@@ -928,3 +1349,5 @@ function makeActionGroup(bundle: DocChangeBundle, stored: DocAction[], undo: Doc
     internal: Boolean(bundle.internal),
   };
 }
+
+export { EncryptionAccessError };

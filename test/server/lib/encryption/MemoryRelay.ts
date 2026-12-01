@@ -7,7 +7,7 @@
 import { base64ToBytes, bytesToBase64 } from "app/common/encryption/EncryptionCrypto";
 import {
   Base64, DOC_SCOPE, DocKeyInfo, DocKeyRecord, EncryptedActionRecord, EncryptedDocOpenResult,
-  EncryptedPushResult, EncryptedSnapshotRecord, EncryptionMember, NewKeyRequest,
+  EncryptedPushResult, EncryptedSnapshotRecord, EncryptionMember, isColumnScope, NewKeyRequest, ScopeBinding,
 } from "app/common/encryption/EncryptionTypes";
 import { IEncryptionRelay, LocalActiveDoc } from "app/common/encryption/LocalActiveDoc";
 
@@ -23,6 +23,7 @@ export class MemoryRelay {
   public snapshots: EncryptedSnapshotRecord[] = [];
   public keys: DocKeyInfo[] = [];
   public wraps: DocKeyRecord[] = [];
+  public bindings: ScopeBinding[] = [];
   public members: MemoryMember[] = [];
   public pushes = { accepted: 0, refused: 0, denied: 0 };
   // Every push attempt, in order, by member.
@@ -69,7 +70,7 @@ export class MemoryRelay {
     return {
       keys: this.keys.map(k => ({ ...k })),
       myKeys: this.wraps.filter(w => w.userId === userId),
-      bindings: [],
+      bindings: this.bindings.map(b => ({ ...b })),
     };
   }
 
@@ -118,11 +119,16 @@ export class MemoryRelay {
     if (!isFirstDocKey && request.baseActionNum !== this.head) {
       return { accepted: false, head: this.head };
     }
+    const bindsColumn = !current && isColumnScope(request.scope);
+    if (bindsColumn && !request.colRef) { throw new Error("A new column scope must say which column it protects"); }
     for (const key of this.keys) {
       if (key.scope === request.scope) { key.current = false; key.rotateOnNextEdit = false; }
     }
     const actionNum = isFirstDocKey ? 0 : this.head + 1;
     this.keys.push({ keyId: request.keyId, scope: request.scope, current: true, rotateOnNextEdit: false, actionNum });
+    if (bindsColumn) {
+      this.bindings.push({ scope: request.scope, colRef: request.colRef!, boundAt: actionNum, releasedAt: null });
+    }
     this.wraps.push(...request.wraps.map(w => ({ ...w, keyId: request.keyId })));
     if (isFirstDocKey) { return { accepted: true, actionNum: 0, timeMs: Date.now() }; }
     const record = this._append(
@@ -133,6 +139,22 @@ export class MemoryRelay {
       this.saveSnapshot(from.userId, record.actionNum, this.currentKey(DOC_SCOPE)!.keyId,
         bytesToBase64(snapshot.payload), snapshot.compact);
     }
+    this._broadcast(from, record);
+    return { accepted: true, actionNum: record.actionNum, timeMs: record.timeMs };
+  }
+
+  public releaseScope(from: RelayClient, scope: string, baseActionNum: number, payload?: Base64): EncryptedPushResult {
+    if (this.members.find(m => m.userId === from.userId)?.access !== "owners") {
+      throw new Error("Only owners can make columns public");
+    }
+    const binding = this.bindings.find(b => b.scope === scope && b.releasedAt === null);
+    const current = this.currentKey(scope);
+    if (!binding || !current || !this.wraps.some(w => w.keyId === current.keyId && w.userId === from.userId)) {
+      throw new Error("Only members holding a column's key can make it public");
+    }
+    if (baseActionNum !== this.head) { return { accepted: false, head: this.head }; }
+    binding.releasedAt = this.head + 1;
+    const record = this._append({ kind: "key", keyId: current.keyId, payload: payload || "", userId: from.userId });
     this._broadcast(from, record);
     return { accepted: true, actionNum: record.actionNum, timeMs: record.timeMs };
   }
@@ -243,5 +265,9 @@ export class RelayClient implements IEncryptionRelay {
 
   public async createKey(request: NewKeyRequest, snapshot?: { payload: Uint8Array, compact: boolean }) {
     return this._relay.createKey(this, request, snapshot);
+  }
+
+  public async releaseScope(scope: string, baseActionNum: number, record?: Base64) {
+    return this._relay.releaseScope(this, scope, baseActionNum, record);
   }
 }

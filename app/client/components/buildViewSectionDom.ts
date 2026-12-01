@@ -1,5 +1,6 @@
 import BaseView from "app/client/components/BaseView";
 import { GristDoc } from "app/client/components/GristDoc";
+import { buildPrivateTableMarker } from "app/client/encryption/EncryptionUI";
 import { makeT } from "app/client/lib/localization";
 import { ViewRec, ViewSectionRec } from "app/client/models/DocModel";
 import { filterBar } from "app/client/ui/FilterBar";
@@ -113,6 +114,8 @@ export function buildViewSectionDom(options: {
       ),
       dom.maybe(use => use(use(viewInstance.viewSection.table).summarySourceTable), () =>
         cssSigmaIcon("Pivot", testId("sigma"))),
+      dom.domComputed(use => vs.isDisposed() ? null : use(vs.table),
+        table => table ? dom.create(buildPrivateTableMarker, gristDoc, table) : null),
       buildWidgetTitle(
         vs,
         { tableNameHidden, widgetNameHidden, disabled: !renamable },

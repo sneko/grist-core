@@ -15,6 +15,7 @@ import { makeT } from "app/client/lib/localization";
 import { reportError } from "app/client/models/AppModel";
 import { DataRowModel } from "app/client/models/DataRowModel";
 import { ColumnRec, DocModel, ViewFieldRec } from "app/client/models/DocModel";
+import { reportWarning } from "app/client/models/errors";
 import { type KoReactive, SaveableObjObservable, setSaveValue } from "app/client/models/modelUtil";
 import { FieldSettingsMenu } from "app/client/ui/FieldMenus";
 import { translateColumnTypeLabel } from "app/client/ui/GridViewMenus";
@@ -33,6 +34,7 @@ import { NewAbstractWidget } from "app/client/widgets/NewAbstractWidget";
 import { IEditorConstructor } from "app/client/widgets/NewBaseEditor";
 import * as UserType from "app/client/widgets/UserType";
 import * as UserTypeImpl from "app/client/widgets/UserTypeImpl";
+import { isLockedCell } from "app/common/encryption/LockedCell";
 import { getReferencedTableId, isFullReferencingType } from "app/common/gristTypes";
 import * as gristTypes from "app/common/gristTypes";
 import { CombinedStyle, Style } from "app/common/Styles";
@@ -125,6 +127,9 @@ export class FieldBuilder extends Disposable {
   private readonly _widgetCons: ko.Computed<{ create: (...args: any[]) => NewAbstractWidget }>;
   private readonly _docModel: DocModel;
   private readonly _readonly: Computed<boolean>;
+  // In encrypted documents: whether the user can't change this column's values (see
+  // whyCantEditValues()), to show it on its cells.
+  private readonly _valuesBlocked: Computed<boolean>;
   private readonly _isForm: ko.Computed<boolean>;
   private readonly _showRefConfigPopup: ko.Observable<boolean>;
   private readonly _isEditorActive = Observable.create(this, false);
@@ -141,6 +146,17 @@ export class FieldBuilder extends Disposable {
 
     this._readonly = Computed.create(this, use =>
       use(gristDoc.isReadonly) || use(field.disableEditData) || Boolean(this._options.isPreview));
+
+    const encryption = gristDoc.docComm.encryption;
+    const keysVersion = Observable.create(this, 0);
+    if (encryption) {
+      this.autoDispose(encryption.keysChanged.addListener(() => keysVersion.set(keysVersion.get() + 1)));
+    }
+    this._valuesBlocked = Computed.create(this, (use) => {
+      use(keysVersion);
+      if (!encryption || use(this._readonly) || use(this.origColumn.isFormula)) { return false; }
+      return Boolean(encryption.whyCantEditValues(use(use(this.origColumn.table).tableId), use(this.origColumn.colId)));
+    });
 
     this._isForm = this.autoDispose(ko.computed(() => {
       return this.field.viewSection().widgetType() === WidgetType.Form;
@@ -747,6 +763,7 @@ export class FieldBuilder extends Disposable {
           }),
         )),
         kd.toggleClass("readonly", toKo(ko, this._readonly)),
+        kd.toggleClass("field_blocked", toKo(ko, this._valuesBlocked)),
         kd.maybe(isSelected, () => dom("div.selected_cursor",
           kd.toggleClass("active_cursor", isActive),
         )),
@@ -787,6 +804,24 @@ export class FieldBuilder extends Disposable {
     if (gristTypes.isCensored(value) && !this.origColumn.isFormula.peek()) {
       return clearOwn();
     }
+    // Private values of encrypted documents can't be edited by members who can't read them.
+    // (Members who can see them locked when their value didn't check out: they can set it again.)
+    const isLocked = isLockedCell(value);
+    if (isLocked && !this._canReadPrivateValues()) {
+      reportWarning(t("You don't have access to this private column"), { key: "locked-cell" });
+      return clearOwn();
+    }
+
+    // Nor values used by private formulas they can't compute: say so before they type anything.
+    const cantEdit = this._readonly.get() || this.origColumn.isFormula.peek() ? null :
+      this.gristDoc.docComm.encryption?.whyCantEditValues(
+        this.origColumn.table.peek().tableId.peek(), this.origColumn.colId.peek());
+    if (cantEdit) {
+      reportWarning(cantEdit === "noAccess" ? t("You don't have access to this private column") :
+        t(`This value is used by a calculation you don't have access to: it has to be changed by a member who can read the private columns it uses.`),
+      { key: "locked-cell" });
+      return clearOwn();
+    }
 
     const editorCtor: IEditorConstructor =
       UserTypeImpl.getEditorConstructor(this.options().widget, this._readOnlyPureType());
@@ -820,7 +855,8 @@ export class FieldBuilder extends Disposable {
       cellElem,
       editorCtor,
       state: options.state,
-      startVal: this._readonly.get() ? undefined : options.init, // don't start with initial value
+      // don't start with initial value (nor with the placeholder of a locked value)
+      startVal: this._readonly.get() ? undefined : (options.init ?? (isLocked ? "" : undefined)),
       readonly: this._readonly.get(), // readonly for editor will not be observable
       event: options.event,
     });
@@ -966,6 +1002,14 @@ export class FieldBuilder extends Disposable {
 
     // Add editor to document holder - this will prevent multiple formula editor instances.
     this.gristDoc.fieldEditorHolder.autoDispose(formulaEditor);
+  }
+
+  // Whether the user can read the values of this column, which may be private in encrypted documents.
+  private _canReadPrivateValues(): boolean {
+    const encryption = this.gristDoc.docComm.encryption;
+    if (!encryption) { return true; }
+    const scopes = encryption.columnScopes(this.origColumn.table.peek().tableId.peek(), this.origColumn.colId.peek());
+    return scopes.every(scope => encryption.canReadScope(scope));
   }
 }
 
